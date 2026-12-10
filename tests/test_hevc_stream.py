@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -418,3 +419,32 @@ def test_encoded_frame_tap_skips_the_decoder() -> None:
     assert tap.get_nowait() is None
 
     assert install_encoded_frame_tap(object(), lambda d, t: None) is False
+
+
+@pytest.mark.usefixtures("patched")
+def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
+    """Newer aiortc calls jitter_buffer.add(packet, retransmitted=...); the
+    override must pass it through instead of raising TypeError, which tore
+    down every snapshot stream on its first packet."""
+    seen: list[bool] = []
+
+    class NewerJitterBuffer(jitterbuffer.JitterBuffer):
+        def add(self, packet, retransmitted=False):  # type: ignore[override]
+            seen.append(retransmitted)
+            return super().add(packet)
+
+    module = SimpleNamespace(
+        JitterBuffer=NewerJitterBuffer, uint16_add=jitterbuffer.uint16_add
+    )
+    buffer = make_hole_skipping_jitter_buffer(module, _Clock())(
+        capacity=512, is_video=True
+    )
+    decoder = h264.H264Decoder()
+    frames = []
+    for packet in _camera_packets(same_ts_first_gop=False):
+        _, packet._data = h264.H264PayloadDescriptor.parse(packet.payload)
+        _, encoded = buffer.add(packet, retransmitted=False)
+        if encoded is not None:
+            frames.extend(decoder.decode(encoded))
+    assert seen and not any(seen)
+    assert len(frames) == 12

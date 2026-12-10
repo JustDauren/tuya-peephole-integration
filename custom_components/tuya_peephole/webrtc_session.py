@@ -264,14 +264,16 @@ def make_hole_skipping_jitter_buffer(
                     return count
             return self._capacity
 
-        def add(self, packet: Any) -> tuple[bool, Any]:
+        def add(self, packet: Any, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            # Newer aiortc passes extra arguments (e.g. retransmitted=);
+            # hand them to the stock buffer unchanged.
             seq = packet.sequence_number
             if self._tuya_newest is None or 0 < uint16_add(
                 seq, -self._tuya_newest
             ) < 0x8000:
                 self._tuya_newest = seq
 
-            pli_flag, frame = super().add(packet)
+            pli_flag, frame = super().add(packet, *args, **kwargs)
             if frame is not None or self._origin is None:
                 self._tuya_hole_since = None
                 return pli_flag, frame
