@@ -395,13 +395,21 @@ class ServerWebRTCSession:
 
     _label = "WebRTC"
 
-    def __init__(self, coordinator: TuyaPeepholeCoordinator) -> None:
+    def __init__(
+        self, coordinator: TuyaPeepholeCoordinator, use_relays: bool = False
+    ) -> None:
         """Initialize the session.
 
         Args:
             coordinator: The Tuya Peephole coordinator instance.
+            use_relays: Connect through Tuya's STUN/TURN servers too. Its
+                media server is normally reachable directly, and video then
+                starts sooner, so this is for networks that block that.
         """
         self._coordinator = coordinator
+        self._use_relays = use_relays
+        self._receiver: Any = None  # RTCRtpReceiver of the video
+        self.connected = False  # whether the PeerConnection ever connected
         self._pc: Any = None  # RTCPeerConnection (typed as Any for optional dep)
         self._session_id: str | None = None
         self._answer_event = asyncio.Event()
@@ -471,7 +479,11 @@ class ServerWebRTCSession:
 
             # Step 3: Build ICE server configuration
             config = RTCConfiguration(
-                iceServers=build_aiortc_ice_servers(p2p_ices)
+                iceServers=(
+                    build_aiortc_ice_servers(p2p_ices)
+                    if self._use_relays
+                    else []  # None would make aiortc use a default server
+                )
             )
 
             # Step 4: Create PeerConnection and media sinks
@@ -482,7 +494,8 @@ class ServerWebRTCSession:
             transceiver = self._pc.addTransceiver(
                 "video", direction="recvonly"
             )
-            install_hole_skipping_jitter_buffer(transceiver.receiver)
+            self._receiver = transceiver.receiver
+            install_hole_skipping_jitter_buffer(self._receiver)
 
             # Step 6: Register track handler
             @self._pc.on("track")
@@ -500,6 +513,8 @@ class ServerWebRTCSession:
                 _LOGGER.debug(
                     "%s PeerConnection state: %s", self._label, state
                 )
+                if state == "connected":
+                    self.connected = True
                 if state == "failed":
                     _LOGGER.warning(
                         "%s PeerConnection failed, stopping session",
@@ -607,6 +622,13 @@ class ServerWebRTCSession:
         finally:
             if not self._started:
                 await self.async_stop()
+
+    async def _async_video_packets(self) -> int:
+        """Return how many video packets have arrived so far."""
+        if self._receiver is None:
+            return 0
+        stats = (await self._receiver.getStats()).values()
+        return sum(s.packetsReceived for s in stats if s.type == "inbound-rtp")
 
     def _on_signaling_message(self, payload: bytes) -> None:
         """Handle incoming MQTT protocol 302 message (answer or candidate).

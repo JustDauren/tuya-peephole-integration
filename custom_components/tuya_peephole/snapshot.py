@@ -14,7 +14,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from .const import (
-    SNAPSHOT_ATTEMPT_TIMEOUTS,
+    SNAPSHOT_ATTEMPTS,
+    SNAPSHOT_NO_FRAME_TIMEOUT,
+    SNAPSHOT_RELAY_SILENCE_TIMEOUT,
+    SNAPSHOT_SILENCE_TIMEOUT,
     SNAPSHOT_SKIP_FRAMES,
     SNAPSHOT_STALL_TIMEOUT,
 )
@@ -31,9 +34,11 @@ class SnapshotSession(ServerWebRTCSession):
 
     _label = "Snapshot"
 
-    def __init__(self, coordinator: TuyaPeepholeCoordinator) -> None:
+    def __init__(
+        self, coordinator: TuyaPeepholeCoordinator, use_relays: bool = False
+    ) -> None:
         """Initialize the snapshot session."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, use_relays)
         self._frame_ready = asyncio.Event()
         self._latest_frame: Any = None  # av.VideoFrame
         self._reader_task: asyncio.Task[None] | None = None
@@ -80,19 +85,44 @@ class SnapshotSession(ServerWebRTCSession):
             # MediaStreamError when the track ends, or a decode error
             _LOGGER.debug("Snapshot frame reader stopped", exc_info=True)
         finally:
-            if self._latest_frame is not None:
-                self._frame_ready.set()
+            # Also without a frame: the stream is over, so stop waiting
+            self._frame_ready.set()
 
-    async def async_wait_frame(self, timeout: float) -> Any:
-        """Wait for a settled frame; on timeout return the newest one, if any."""
-        try:
-            await asyncio.wait_for(self._frame_ready.wait(), timeout=timeout)
-        except TimeoutError:
-            _LOGGER.debug(
-                "Snapshot: no settled frame after %ss (have frame: %s)",
-                timeout,
-                self._latest_frame is not None,
-            )
+    async def async_wait_frame(
+        self, timeout: float = SNAPSHOT_NO_FRAME_TIMEOUT
+    ) -> Any:
+        """Wait for a settled frame and return it.
+
+        Gives up after `timeout` seconds, or earlier once no packets arrive
+        any more or the stream ends. Returns the newest frame then, if any.
+        """
+        silence = (
+            SNAPSHOT_RELAY_SILENCE_TIMEOUT
+            if self._use_relays
+            else SNAPSHOT_SILENCE_TIMEOUT
+        )
+        loop = asyncio.get_running_loop()
+        packets, last_packet = 0, loop.time()
+        deadline = last_packet + timeout
+        while not self._stopped:
+            now = loop.time()
+            if now >= deadline or now - last_packet >= silence:
+                _LOGGER.debug(
+                    "Snapshot: giving up on the stream (%d video packets, "
+                    "have frame: %s)",
+                    packets,
+                    self._latest_frame is not None,
+                )
+                break
+            try:
+                await asyncio.wait_for(
+                    self._frame_ready.wait(), min(1, deadline - now)
+                )
+                break
+            except TimeoutError:
+                count = await self._async_video_packets()
+                if count != packets:
+                    packets, last_packet = count, loop.time()
         return self._latest_frame
 
     async def _async_close_media(self) -> None:
@@ -119,7 +149,7 @@ async def async_capture_snapshot(
     """Wake the camera, grab one frame over WebRTC, and return it as JPEG.
 
     Returns None if aiortc is missing, the camera does not answer, or no
-    frame arrives on any of the SNAPSHOT_ATTEMPT_TIMEOUTS streams.
+    frame arrives on any of SNAPSHOT_ATTEMPTS streams.
     """
     if not AIORTC_AVAILABLE:
         _LOGGER.error("aiortc is not installed -- cannot capture snapshot")
@@ -132,28 +162,30 @@ async def async_capture_snapshot(
     coordinator.api.invalidate_cache()
 
     frame = None
-    attempts = len(SNAPSHOT_ATTEMPT_TIMEOUTS)
-    for attempt, timeout in enumerate(SNAPSHOT_ATTEMPT_TIMEOUTS, start=1):
-        session = SnapshotSession(coordinator)
+    use_relays = False
+    for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
+        session = SnapshotSession(coordinator, use_relays)
         try:
             if not await session.async_start():
                 _LOGGER.warning("Snapshot: could not open a stream to the camera")
                 return None
-            frame = await session.async_wait_frame(timeout)
+            frame = await session.async_wait_frame()
         finally:
             await session.async_stop()
         if frame is not None:
             break
         _LOGGER.debug(
-            "Snapshot: no video frame within %ds (attempt %d of %d)",
-            timeout,
+            "Snapshot: no video frame (attempt %d of %d, relays: %s)",
             attempt,
-            attempts,
+            SNAPSHOT_ATTEMPTS,
+            use_relays,
         )
+        if not session.connected:
+            use_relays = True
 
     if frame is None:
         _LOGGER.warning(
-            "Snapshot: no video frame received in %d attempts", attempts
+            "Snapshot: no video frame received in %d attempts", SNAPSHOT_ATTEMPTS
         )
         return None
     image = await coordinator.hass.async_add_executor_job(frame_to_jpeg, frame)

@@ -54,10 +54,14 @@ WEBRTC_SUBSCRIBE_TOPIC_TEMPLATE = "/av/u/{msid}"
 WEBRTC_STREAM_TYPE_HD = 0
 
 # Snapshot settings
-# Seconds to wait for a picture, per stream. Every new stream opens with a
-# keyframe, while a running one sends the next only ~12 s later, so when the
-# opening keyframe is damaged a new stream is the quicker way to a picture.
-# The last attempt waits long enough for that next keyframe.
-SNAPSHOT_ATTEMPT_TIMEOUTS = (5, 5, 15)
+SNAPSHOT_ATTEMPTS = 3  # streams to try before giving up
+# Open a new stream when no video packets come in for this long. A stream
+# opened just as the camera wakes sometimes never sends any. Video takes
+# longer to start when relays are in use.
+SNAPSHOT_SILENCE_TIMEOUT = 8
+SNAPSHOT_RELAY_SILENCE_TIMEOUT = 20
+# Wait longer while packets do come in: after a lost one nothing can be
+# decoded until the next keyframe, every ~13 s (the camera ignores PLIs).
+SNAPSHOT_NO_FRAME_TIMEOUT = 24
 SNAPSHOT_STALL_TIMEOUT = 1.0  # seconds without a new frame: take the last one
 SNAPSHOT_SKIP_FRAMES = 5  # decoded frames to skip while the stream settles

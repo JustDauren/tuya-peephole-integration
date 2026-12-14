@@ -7,6 +7,7 @@ Requirements covered: CTRL-02 (snapshot)
 from __future__ import annotations
 
 import asyncio
+import itertools
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -133,6 +134,78 @@ class TestSnapshotSessionFrames:
             assert await session.async_wait_frame(timeout=2) == "a"
         await session._async_close_media()
 
+    async def _wait_with_packets(
+        self, coordinator, packet_counts, silence=0.05, timeout=0.5
+    ) -> float:
+        """Wait on a frameless stream; return how long it took to give up."""
+        from custom_components.tuya_peephole import snapshot
+
+        session = snapshot.SnapshotSession(coordinator)
+        session._async_video_packets = AsyncMock(side_effect=packet_counts)
+        real_wait_for = asyncio.wait_for
+
+        async def fast_wait_for(awaitable, delay):
+            return await real_wait_for(awaitable, min(delay, 0.01))
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        with (
+            patch.object(snapshot, "SNAPSHOT_SILENCE_TIMEOUT", silence),
+            patch.object(snapshot.asyncio, "wait_for", fast_wait_for),
+        ):
+            assert await session.async_wait_frame(timeout=timeout) is None
+        return loop.time() - start
+
+    @pytest.mark.asyncio
+    async def test_silent_stream_is_given_up_early(
+        self, mock_recording_coordinator
+    ) -> None:
+        """No packets at all: no point in waiting for a keyframe."""
+        took = await self._wait_with_packets(
+            mock_recording_coordinator, itertools.repeat(0)
+        )
+        assert took < 0.4
+
+    @pytest.mark.asyncio
+    async def test_arriving_packets_keep_the_stream_open(
+        self, mock_recording_coordinator
+    ) -> None:
+        """Packets without a picture: the next keyframe is worth waiting for."""
+        took = await self._wait_with_packets(
+            mock_recording_coordinator, itertools.count(1)
+        )
+        assert took >= 0.5
+
+    @pytest.mark.asyncio
+    async def test_ended_stream_stops_the_wait(
+        self, mock_recording_coordinator
+    ) -> None:
+        """A stream that ends without a frame is not waited on."""
+        from custom_components.tuya_peephole.snapshot import SnapshotSession
+
+        session = SnapshotSession(mock_recording_coordinator)
+        await session._async_on_video_track(_FakeTrack([]))
+        frame = await asyncio.wait_for(session.async_wait_frame(), timeout=2)
+        assert frame is None
+
+    @pytest.mark.asyncio
+    async def test_only_video_packets_are_counted(
+        self, mock_recording_coordinator
+    ) -> None:
+        """Transport stats also have packetsReceived, for handshake packets."""
+        from custom_components.tuya_peephole.snapshot import SnapshotSession
+
+        session = SnapshotSession(mock_recording_coordinator)
+        assert await session._async_video_packets() == 0
+        session._receiver = MagicMock()
+        session._receiver.getStats = AsyncMock(
+            return_value={
+                "a": MagicMock(type="transport", packetsReceived=7),
+                "b": MagicMock(type="inbound-rtp", packetsReceived=3),
+            }
+        )
+        assert await session._async_video_packets() == 3
+
     @pytest.mark.asyncio
     async def test_no_frames_returns_none(self, mock_recording_coordinator) -> None:
         """No frame at all -> None after the timeout."""
@@ -229,9 +302,27 @@ class TestAsyncCaptureSnapshot:
             )
 
         assert image is None
-        timeouts = [c.args[0] for c in session.async_wait_frame.await_args_list]
-        assert timeouts == list(snapshot.SNAPSHOT_ATTEMPT_TIMEOUTS)
-        assert session.async_stop.await_count == len(timeouts)
+        assert session.async_wait_frame.await_count == snapshot.SNAPSHOT_ATTEMPTS
+        assert session.async_stop.await_count == snapshot.SNAPSHOT_ATTEMPTS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("connected", "relays"),
+        [(True, [False, False, False]), (False, [False, True, True])],
+    )
+    async def test_relays_only_after_a_failed_direct_connection(
+        self, mock_recording_coordinator, connected, relays
+    ) -> None:
+        """A silent stream is retried directly; an unreachable server is
+        retried through Tuya's relays."""
+        from custom_components.tuya_peephole import snapshot
+
+        session, patcher = self._patch_session(frame=None)
+        session.connected = connected
+        with patcher as session_cls:
+            await snapshot.async_capture_snapshot(mock_recording_coordinator)
+
+        assert [c.args[1] for c in session_cls.call_args_list] == relays
 
     @pytest.mark.asyncio
     async def test_capture_retries_with_a_fresh_stream(
@@ -607,7 +698,7 @@ class TestSessionSignalingMsid:
         with (
             patch.object(webrtc_session, "AIORTC_AVAILABLE", True),
             patch.object(webrtc_session, "RTCPeerConnection", return_value=pc, create=True),
-            patch.object(webrtc_session, "RTCConfiguration", create=True),
+            patch.object(webrtc_session, "RTCConfiguration", create=True) as config,
             patch.object(webrtc_session, "WEBRTC_SESSION_TIMEOUT", 0.01),
         ):
             started = await session.async_start()
@@ -620,3 +711,5 @@ class TestSessionSignalingMsid:
         assert "test_msid_789" in offer
         assert "freshly_minted_msid" not in offer
         coord.api.async_get_mqtt_config.assert_not_called()
+        # Direct by default; None would make aiortc use a public STUN server
+        config.assert_called_once_with(iceServers=[])
