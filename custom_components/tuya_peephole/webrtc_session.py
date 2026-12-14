@@ -274,6 +274,9 @@ def make_hole_skipping_jitter_buffer(
                 self._tuya_newest = seq
 
             pli_flag, frame = super().add(packet, *args, **kwargs)
+            if isinstance(frame, list):
+                # aiortc 1.17+ returns a list of frames and skips gaps itself
+                return pli_flag, frame
             if frame is not None or self._origin is None:
                 self._tuya_hole_since = None
                 return pli_flag, frame

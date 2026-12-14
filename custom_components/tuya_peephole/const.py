@@ -61,7 +61,12 @@ EVENT_HISTORY_CACHE_TTL = 300  # 5-minute cache for event history
 EVENT_HISTORY_LIMIT = 20  # Number of recent events to fetch
 
 # Snapshot settings
-SNAPSHOT_TIMEOUT = 15  # seconds to wait for snapshot frame
+# Seconds to wait for a picture, per stream. Every new stream opens with a
+# keyframe, while a running one sends the next only ~12 s later, so when the
+# opening keyframe is damaged a new stream is the quicker way to a picture.
+# The last attempt waits long enough for that next keyframe.
+SNAPSHOT_ATTEMPT_TIMEOUTS = (5, 5, 15)
+SNAPSHOT_STALL_TIMEOUT = 1.0  # seconds without a new frame: take the last one
 SNAPSHOT_SKIP_FRAMES = 5  # decoded frames to skip while the stream settles
 
 # Recording settings

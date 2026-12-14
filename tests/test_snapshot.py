@@ -95,6 +95,45 @@ class TestSnapshotSessionFrames:
         assert session._reader_task.done()
 
     @pytest.mark.asyncio
+    async def test_stalled_stream_uses_last_good_frame(
+        self, mock_recording_coordinator
+    ) -> None:
+        """A lost packet stops the decoder until the next keyframe (~12 s);
+        the intact frames before it are used instead of waiting."""
+        from custom_components.tuya_peephole import snapshot
+
+        session = snapshot.SnapshotSession(mock_recording_coordinator)
+        with patch.object(snapshot, "SNAPSHOT_STALL_TIMEOUT", 0.01):
+            await session._async_on_video_track(
+                _HangingTrack(["a", "b", "c", "d"])
+            )
+            # the outer timeout fails the test if the stall is not noticed
+            frame = await asyncio.wait_for(
+                session.async_wait_frame(timeout=60), timeout=2
+            )
+
+        assert frame == "d"
+        await session._async_close_media()
+
+    @pytest.mark.asyncio
+    async def test_slow_first_frame_is_not_a_stall(
+        self, mock_recording_coordinator
+    ) -> None:
+        """Before any frame arrived there is nothing to fall back to."""
+        from custom_components.tuya_peephole import snapshot
+
+        class _SlowTrack(_HangingTrack):
+            async def recv(self):
+                await asyncio.sleep(0.05)
+                return await super().recv()
+
+        session = snapshot.SnapshotSession(mock_recording_coordinator)
+        with patch.object(snapshot, "SNAPSHOT_STALL_TIMEOUT", 0.01):
+            await session._async_on_video_track(_SlowTrack(["a"]))
+            assert await session.async_wait_frame(timeout=2) == "a"
+        await session._async_close_media()
+
+    @pytest.mark.asyncio
     async def test_no_frames_returns_none(self, mock_recording_coordinator) -> None:
         """No frame at all -> None after the timeout."""
         from custom_components.tuya_peephole.snapshot import SnapshotSession
@@ -180,7 +219,7 @@ class TestAsyncCaptureSnapshot:
 
     @pytest.mark.asyncio
     async def test_capture_no_frame(self, mock_recording_coordinator) -> None:
-        """Stream opens but no frame arrives -> None."""
+        """No frame on any attempt -> None, every stream stopped."""
         from custom_components.tuya_peephole import snapshot
 
         session, patcher = self._patch_session(frame=None)
@@ -190,7 +229,43 @@ class TestAsyncCaptureSnapshot:
             )
 
         assert image is None
-        session.async_stop.assert_awaited_once()
+        timeouts = [c.args[0] for c in session.async_wait_frame.await_args_list]
+        assert timeouts == list(snapshot.SNAPSHOT_ATTEMPT_TIMEOUTS)
+        assert session.async_stop.await_count == len(timeouts)
+
+    @pytest.mark.asyncio
+    async def test_capture_retries_with_a_fresh_stream(
+        self, mock_recording_coordinator
+    ) -> None:
+        """No frame on the first stream -> it is closed before a new one opens."""
+        from custom_components.tuya_peephole import snapshot
+
+        events: list[str] = []
+        frame = MagicMock(width=640, height=480)
+
+        def make_session(name, result):
+            session = MagicMock()
+            session.async_start = AsyncMock(
+                side_effect=lambda: events.append(f"start {name}") or True
+            )
+            session.async_wait_frame = AsyncMock(return_value=result)
+            session.async_stop = AsyncMock(
+                side_effect=lambda: events.append(f"stop {name}")
+            )
+            return session
+
+        with patch.object(
+            snapshot,
+            "SnapshotSession",
+            side_effect=[make_session("1", None), make_session("2", frame)],
+        ), patch.object(snapshot, "frame_to_jpeg", return_value=b"jpeg"):
+            image = await snapshot.async_capture_snapshot(
+                mock_recording_coordinator
+            )
+
+        assert image == b"jpeg"
+        assert events == ["start 1", "stop 1", "start 2", "stop 2"]
+        mock_recording_coordinator.async_wake_camera.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_capture_without_aiortc(self, mock_recording_coordinator) -> None:

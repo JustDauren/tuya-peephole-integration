@@ -13,7 +13,11 @@ import io
 import logging
 from typing import TYPE_CHECKING, Any
 
-from .const import SNAPSHOT_SKIP_FRAMES, SNAPSHOT_TIMEOUT
+from .const import (
+    SNAPSHOT_ATTEMPT_TIMEOUTS,
+    SNAPSHOT_SKIP_FRAMES,
+    SNAPSHOT_STALL_TIMEOUT,
+)
 from .webrtc_session import AIORTC_AVAILABLE, ServerWebRTCSession
 
 if TYPE_CHECKING:
@@ -45,11 +49,26 @@ class SnapshotSession(ServerWebRTCSession):
 
         The first decoded frames after connecting can be grey or partially
         drawn while the decoder catches up, so a few are skipped.
+
+        A lost packet stops the decoder until the next keyframe, which can be
+        12 s away. The frames decoded before the gap are intact, so once no
+        new one arrives for SNAPSHOT_STALL_TIMEOUT the newest is used.
         """
         count = 0
         try:
             while True:
-                frame = await track.recv()
+                try:
+                    frame = await asyncio.wait_for(
+                        track.recv(),
+                        None
+                        if self._latest_frame is None
+                        else SNAPSHOT_STALL_TIMEOUT,
+                    )
+                except TimeoutError:
+                    _LOGGER.debug(
+                        "Snapshot: stream stalled after %d frames", count
+                    )
+                    return  # the finally block signals the newest frame
                 self._latest_frame = frame
                 count += 1
                 if count > SNAPSHOT_SKIP_FRAMES:
@@ -100,7 +119,7 @@ async def async_capture_snapshot(
     """Wake the camera, grab one frame over WebRTC, and return it as JPEG.
 
     Returns None if aiortc is missing, the camera does not answer, or no
-    frame arrives within SNAPSHOT_TIMEOUT seconds.
+    frame arrives on any of the SNAPSHOT_ATTEMPT_TIMEOUTS streams.
     """
     if not AIORTC_AVAILABLE:
         _LOGGER.error("aiortc is not installed -- cannot capture snapshot")
@@ -112,27 +131,36 @@ async def async_capture_snapshot(
         _LOGGER.warning("Camera did not confirm wake, trying snapshot anyway")
     coordinator.api.invalidate_cache()
 
-    session = SnapshotSession(coordinator)
-    try:
-        if not await session.async_start():
-            _LOGGER.warning("Snapshot: could not open a stream to the camera")
-            return None
-        frame = await session.async_wait_frame(SNAPSHOT_TIMEOUT)
-        if frame is None:
-            _LOGGER.warning(
-                "Snapshot: no video frame received within %ds",
-                SNAPSHOT_TIMEOUT,
-            )
-            return None
-        image = await coordinator.hass.async_add_executor_job(
-            frame_to_jpeg, frame
-        )
+    frame = None
+    attempts = len(SNAPSHOT_ATTEMPT_TIMEOUTS)
+    for attempt, timeout in enumerate(SNAPSHOT_ATTEMPT_TIMEOUTS, start=1):
+        session = SnapshotSession(coordinator)
+        try:
+            if not await session.async_start():
+                _LOGGER.warning("Snapshot: could not open a stream to the camera")
+                return None
+            frame = await session.async_wait_frame(timeout)
+        finally:
+            await session.async_stop()
+        if frame is not None:
+            break
         _LOGGER.debug(
-            "Snapshot captured: %dx%d, %d bytes",
-            frame.width,
-            frame.height,
-            len(image),
+            "Snapshot: no video frame within %ds (attempt %d of %d)",
+            timeout,
+            attempt,
+            attempts,
         )
-        return image
-    finally:
-        await session.async_stop()
+
+    if frame is None:
+        _LOGGER.warning(
+            "Snapshot: no video frame received in %d attempts", attempts
+        )
+        return None
+    image = await coordinator.hass.async_add_executor_job(frame_to_jpeg, frame)
+    _LOGGER.debug(
+        "Snapshot captured: %dx%d, %d bytes",
+        frame.width,
+        frame.height,
+        len(image),
+    )
+    return image

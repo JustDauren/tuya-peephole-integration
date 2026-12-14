@@ -448,3 +448,56 @@ def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
             frames.extend(decoder.decode(encoded))
     assert seen and not any(seen)
     assert len(frames) == 12
+
+
+@pytest.mark.usefixtures("patched")
+def test_buffer_leaves_gaps_to_aiortc_when_it_returns_lists() -> None:
+    """aiortc 1.17+ returns a list of frames from add() and gives up on
+    gaps itself; the override must hand both through untouched."""
+
+    class ListJitterBuffer(jitterbuffer.JitterBuffer):
+        def add(self, packet, retransmitted=False):  # type: ignore[override]
+            pli, frame = super().add(packet)
+            return pli, [] if frame is None else [frame]
+
+    module = SimpleNamespace(
+        JitterBuffer=ListJitterBuffer, uint16_add=jitterbuffer.uint16_add
+    )
+    clock = _Clock()
+    buffer = make_hole_skipping_jitter_buffer(module, clock)(
+        capacity=512, is_video=True
+    )
+    released = []
+    for index, packet in enumerate(_camera_packets(same_ts_first_gop=False)):
+        clock.now += 10 * JITTER_HOLE_TIMEOUT
+        if index == 3:
+            continue
+        _, packet._data = h264.H264PayloadDescriptor.parse(packet.payload)
+        pli, frames = buffer.add(packet, retransmitted=False)
+        assert isinstance(frames, list)
+        assert not pli
+        released += frames
+    assert released == []
+
+
+@pytest.mark.usefixtures("patched")
+@pytest.mark.parametrize("lost", range(1, 5))
+def test_frames_decoded_before_a_lost_picture_are_intact(lost: int) -> None:
+    """What the snapshot's stall handling relies on: after a lost picture the
+    decoder returns nothing until the next keyframe, so every frame it did
+    return is a clean one."""
+    units = split_hevc_access_units(FIXTURE.read_bytes())
+
+    def decode(skip: int | None) -> dict[int, bytes]:
+        decoder, out = h264.H264Decoder(), {}
+        for index, unit in enumerate(units):
+            if index == skip:
+                continue
+            encoded = SimpleNamespace(data=unit, timestamp=index * 9000)
+            for frame in decoder.decode(encoded):
+                out[index] = frame.to_ndarray().tobytes()
+        return out
+
+    clean, lossy = decode(None), decode(lost)
+    assert sorted(lossy) == [*range(lost), *range(6, 12)]
+    assert all(lossy[index] == clean[index] for index in lossy)
