@@ -320,6 +320,48 @@ def test_reordered_packet_is_not_treated_as_lost() -> None:
     assert len(frames) == 12
 
 
+def _frozen_timestamp_packets():
+    """The camera often sends all pictures under one RTP timestamp."""
+    packets = _camera_packets(same_ts_first_gop=False)
+    for packet in packets:
+        packet.timestamp = 1552369069
+    return packets
+
+
+def _pictures_per_packet(buffer, packets) -> list[int]:
+    decoder = h264.H264Decoder()
+    counts = []
+    for packet in packets:
+        buffer._test_clock.now += 0.2
+        _, packet._data = h264.H264PayloadDescriptor.parse(packet.payload)
+        _, encoded = buffer.add(packet)
+        frames = []
+        if encoded is not None:
+            try:
+                frames = decoder.decode(encoded)
+            except h264.av.FFmpegError:
+                pass
+        counts.append(len(frames))
+    return counts
+
+
+@pytest.mark.usefixtures("patched")
+def test_pictures_are_released_while_the_timestamp_stands_still() -> None:
+    packets = _frozen_timestamp_packets()
+    counts = _pictures_per_packet(_hole_skipping_buffer(), packets)
+    # each picture comes out as soon as its last packet is in
+    assert counts == [int(packet.marker) for packet in packets]
+    assert sum(counts) == 12
+
+
+@pytest.mark.usefixtures("patched")
+def test_lost_packet_while_the_timestamp_stands_still() -> None:
+    packets = _frozen_timestamp_packets()
+    del packets[3]
+    counts = _pictures_per_packet(_hole_skipping_buffer(), packets)
+    assert sum(counts) == 6  # the second GOP
+
+
 @pytest.mark.usefixtures("patched")
 def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
     """Newer aiortc calls jitter_buffer.add(packet, retransmitted=...); the
@@ -333,7 +375,9 @@ def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
             return super().add(packet)
 
     module = SimpleNamespace(
-        JitterBuffer=NewerJitterBuffer, uint16_add=jitterbuffer.uint16_add
+        JitterBuffer=NewerJitterBuffer,
+        JitterFrame=jitterbuffer.JitterFrame,
+        uint16_add=jitterbuffer.uint16_add,
     )
     buffer = make_hole_skipping_jitter_buffer(module, _Clock())(
         capacity=512, is_video=True
@@ -360,7 +404,9 @@ def test_buffer_leaves_gaps_to_aiortc_when_it_returns_lists() -> None:
             return pli, [] if frame is None else [frame]
 
     module = SimpleNamespace(
-        JitterBuffer=ListJitterBuffer, uint16_add=jitterbuffer.uint16_add
+        JitterBuffer=ListJitterBuffer,
+        JitterFrame=jitterbuffer.JitterFrame,
+        uint16_add=jitterbuffer.uint16_add,
     )
     clock = _Clock()
     buffer = make_hole_skipping_jitter_buffer(module, clock)(

@@ -235,7 +235,14 @@ def make_hole_skipping_jitter_buffer(
     jitterbuffer_module: Any = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> Any:
-    """Return a JitterBuffer subclass that skips a gap after a short wait.
+    """Return a JitterBuffer subclass that suits the camera's stream.
+
+    It releases a picture on its marker bit (end of picture), as aiortc 1.17+
+    does. Older versions wait for the RTP timestamp to change, but the camera
+    often sends many seconds of pictures under one timestamp, so the video
+    would stand still and then lose them all.
+
+    It also skips a gap after a short wait.
 
     When packets keep arriving behind a missing one for longer than
     JITTER_HOLE_TIMEOUT, the frame with the gap is dropped (it cannot be
@@ -262,6 +269,36 @@ def make_hole_skipping_jitter_buffer(
                 if self._packets[(self._origin + count) % self._capacity] is None:
                     return count
             return self._capacity
+
+        def _remove_frame(self, sequence_number: int) -> Any:
+            """Return the first complete picture (not used by aiortc 1.17+)."""
+            packets: list[Any] = []
+            for count in range(self._capacity):
+                packet = self._packets[(self._origin + count) % self._capacity]
+                if packet is None:
+                    return None
+                if packets and packet.timestamp != packets[0].timestamp:
+                    break
+                packets.append(packet)
+                if packet.marker:
+                    break
+            else:
+                return None
+            self.remove(len(packets))
+            return jitterbuffer_module.JitterFrame(
+                data=b"".join(x._data for x in packets),
+                timestamp=packets[0].timestamp,
+            )
+
+        def _tuya_skip_gap(self, gap: int, newest: int) -> None:
+            """Drop the picture with the missing packet at position gap."""
+            for count in range(gap + 1, newest + 1):
+                packet = self._packets[(self._origin + count) % self._capacity]
+                if packet is not None and packet.marker:
+                    self.remove(count + 1)
+                    return
+            if self.smart_remove(gap + 1):
+                self._origin = None  # everything dropped; reseed on next add
 
         def add(self, packet: Any, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
             # Newer aiortc passes extra arguments (e.g. retransmitted=);
@@ -303,8 +340,8 @@ def make_hole_skipping_jitter_buffer(
                 uint16_add(self._origin, run),
             )
             self._tuya_hole_since = None
-            if self.smart_remove(run + 1):
-                self._origin = None  # everything dropped; reseed on next add
+            self._tuya_skip_gap(run, newest)
+            if self._origin is None:
                 return True, None
             return True, self._remove_frame(seq)
 
