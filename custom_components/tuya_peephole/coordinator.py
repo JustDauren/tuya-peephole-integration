@@ -101,6 +101,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.mqtt_client: TuyaMQTTClient | None = None
         self._camera_state = CameraState.SLEEPING
         self._motion_detected = False
+        self._battery_level: int | None = None
         self._motion_clear_unsub: CALLBACK_TYPE | None = None
         self._wake_cooldown = False
         self._awake_event = asyncio.Event()
@@ -174,6 +175,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "camera_state": self._camera_state,
             "motion_detected": self._motion_detected,
+            "battery_level": self._battery_level,
         }
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -227,6 +229,9 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if message.is_motion:
             self._motion_detected = True
             self._schedule_motion_clear()
+
+        if (level := message.battery_level) is not None:
+            self._battery_level = level
 
         # Push state update to all entities
         try:

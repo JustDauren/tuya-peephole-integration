@@ -18,6 +18,9 @@ _LOGGER = logging.getLogger(__name__)
 # DPS the camera sets true on waking and false on going to sleep
 DPS_AWAKE = "149"
 
+# DPS with the battery percentage, reported every ~10 s while awake
+DPS_BATTERY = "145"
+
 # DPS that carry event notifications as base64-encoded JSON, e.g.
 # {"cmd":"ipc_motion","type":"image","alarm":true,...}. Peepholes use 212
 # (initiative_message); other Tuya cameras use 115 (movement_detect_pic)
@@ -195,6 +198,16 @@ class TuyaMQTTMessage:
             keyword in text_lower
             for keyword in ("pir", "alarm_message", "movement_detect_pic")
         )
+
+    @property
+    def battery_level(self) -> int | None:
+        """Return the battery percentage in this message, if any."""
+        data = self._json.get("data") if isinstance(self._json, dict) else None
+        dps = data.get("dps") if isinstance(data, dict) else None
+        value = dps.get(DPS_BATTERY) if isinstance(dps, dict) else None
+        if type(value) is int and 0 <= value <= 100:
+            return value
+        return None
 
     @property
     def json_data(self) -> dict | None:

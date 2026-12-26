@@ -280,7 +280,7 @@ class TestStaleEntityCleanup:
         device_id = mock_config_entry.data[CONF_DEVICE_ID]
         entries = [
             MagicMock(unique_id=f"{device_id}_{key}", entity_id=f"x.{key}")
-            for key in ("camera", "battery", "wake_camera", "motion_detected", "snapshot")
+            for key in ("camera", "battery", "signal_strength", "wake_camera", "snapshot")
         ]
         registry = MagicMock()
         with (
@@ -296,4 +296,4 @@ class TestStaleEntityCleanup:
             _async_remove_stale_entities(MagicMock(), mock_config_entry)
 
         removed = [c.args[0] for c in registry.async_remove.call_args_list]
-        assert removed == ["x.camera", "x.battery", "x.wake_camera"]
+        assert removed == ["x.camera", "x.signal_strength", "x.wake_camera"]

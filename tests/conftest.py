@@ -67,6 +67,15 @@ class _MockPlatform:
 
 
 _ha_const.Platform = _MockPlatform  # type: ignore[attr-defined]
+
+
+class _MockEntityCategory:
+    """Mock EntityCategory enum."""
+
+    DIAGNOSTIC = "diagnostic"
+
+
+_ha_const.EntityCategory = _MockEntityCategory  # type: ignore[attr-defined]
 _ha_const.PERCENTAGE = "%"  # type: ignore[attr-defined]
 _ha_const.SIGNAL_STRENGTH_DECIBELS_MILLIWATT = "dBm"  # type: ignore[attr-defined]
 
@@ -247,6 +256,19 @@ class _MockSensorEntity:
 _ha_sensor.SensorDeviceClass = _MockSensorDeviceClass  # type: ignore[attr-defined]
 _ha_sensor.SensorStateClass = _MockSensorStateClass  # type: ignore[attr-defined]
 _ha_sensor.SensorEntity = _MockSensorEntity  # type: ignore[attr-defined]
+
+
+class _MockRestoreSensor(_MockSensorEntity):
+    """Mock RestoreSensor with nothing stored."""
+
+    async def async_added_to_hass(self):
+        pass
+
+    async def async_get_last_sensor_data(self):
+        return None
+
+
+_ha_sensor.RestoreSensor = _MockRestoreSensor  # type: ignore[attr-defined]
 
 # homeassistant.helpers.entity_platform
 _ha_helpers_entity_platform = types.ModuleType(
@@ -1012,8 +1034,7 @@ def mock_coordinator(mock_hass_with_loop, mock_mqtt_client):
     coordinator.data = {
         "camera_state": CameraState.SLEEPING,
         "motion_detected": False,
-        "battery_percentage": None,
-        "signal_strength": None,
+        "battery_level": None,
         "last_events": [],
     }
     coordinator.camera_state = CameraState.SLEEPING

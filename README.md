@@ -6,9 +6,10 @@ Custom Home Assistant integration for battery-powered Wi-Fi peephole cameras bas
 
 - **Motion Detection** — Real-time motion alerts via MQTT push (no polling)
 - **Snapshot** — On-demand image: a button wakes the camera, grabs one frame from its WebRTC stream and shows it in an `image` entity (no automatic captures, to save battery)
+- **Battery level** — as last reported by the camera
 - **Re-auth** — Update credentials without removing the integration
 
-Live video, motion recording, the recordings browser, the doorbell event and the battery/signal sensors were removed in 0.5.0. That version lives on in the [`video`](../../tree/video) branch.
+Live video, motion recording, the recordings browser, the doorbell event and the signal sensor were removed in 0.5.0. That version lives on in the [`video`](../../tree/video) branch.
 
 ## Why This Integration?
 
@@ -48,8 +49,9 @@ Copy `custom_components/tuya_peephole/` to your HA `config/custom_components/` d
 | `binary_sensor.tuya_peephole_motion` | Binary Sensor | Motion detection |
 | `button.tuya_peephole_snapshot` | Button | Wake the camera and grab one frame from the stream into the snapshot image |
 | `image.tuya_peephole_snapshot` | Image | Last snapshot; its state is the capture time |
+| `sensor.tuya_peephole_battery` | Sensor | Battery level; only updates while the camera is awake |
 
-Upgrading from an earlier version removes the entities this version no longer provides (camera, doorbell, battery, signal strength, camera awake, wake button) from the entity registry.
+Upgrading from an earlier version removes the entities this version no longer provides (camera, doorbell, signal strength, camera awake, wake button) from the entity registry.
 
 ## Technical Details
 
