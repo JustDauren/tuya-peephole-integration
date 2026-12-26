@@ -72,6 +72,10 @@ LIVE_IDLE_TIMEOUT = 5  # seconds to stay connected after the last viewer left
 # Reconnect when no packets come in for this long. Longer than for snapshots:
 # on weak Wi-Fi video takes ~7 s to start and pauses for several seconds.
 LIVE_SILENCE_TIMEOUT = 15
+# Give up sooner on the first stream if it never sends any packets, which
+# happens when it is opened just as the camera wakes. Only on the first:
+# later ones wait longer in case the link is just slow.
+LIVE_FIRST_SILENCE_TIMEOUT = 8
 # Reconnect sooner if the camera also seems to have fallen asleep, which it
 # does ~2 minutes after each wake, even while streaming. Not at once: a link
 # change reported by Tuya only suggests that it sleeps.

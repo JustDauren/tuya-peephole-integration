@@ -62,6 +62,7 @@ def sessions():
         patch.object(ls, "LiveSession", _FakeSession),
         patch.object(ls, "frame_to_jpeg", lambda frame: f"jpeg-{frame}".encode()),
         patch.object(ls, "LIVE_SILENCE_TIMEOUT", 0.05),
+        patch.object(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 0.05),
         patch.object(ls, "SNAPSHOT_RELAY_SILENCE_TIMEOUT", 0.05),
         patch.object(ls, "LIVE_IDLE_TIMEOUT", 0.03),
     ):
@@ -136,6 +137,49 @@ async def test_reconnects_when_video_stops(coordinator, sessions) -> None:
     assert sessions[0].stopped
     assert not sessions[1].use_relays
     await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_retries_sooner_when_first_stream_is_silent(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    _FakeSession.preset = [[], ["a"]]
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+    assert len(sessions) == 2
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_second_silent_stream_gets_more_time(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    with coordinator.live_stream.open() as viewer:
+        await _until(lambda: len(sessions) == 2)
+        await asyncio.sleep(0.15)
+        assert len(sessions) == 2
+        sessions[1].frames.put_nowait("late")
+        assert await _next(viewer) == b"jpeg-late"
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_early_retry_once_packets_came_in(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+
+    async def packets(self):
+        return 5
+
+    monkeypatch.setattr(_FakeSession, "async_video_packets", packets)
+    with coordinator.live_stream.open():
+        await _until(lambda: sessions)
+        await asyncio.sleep(0.15)
+        assert len(sessions) == 1
+    await coordinator.live_stream.async_shutdown()
 
 
 @pytest.mark.asyncio

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+import io
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
 from custom_components.tuya_peephole import camera as camera_module
 from custom_components.tuya_peephole.camera import TuyaPeepholeCamera
 from custom_components.tuya_peephole.models import CameraState
+from custom_components.tuya_peephole.placeholder import waking_jpeg
 
 
 @pytest.fixture
@@ -74,8 +76,43 @@ async def test_viewer_is_released_when_the_browser_leaves(
         pytest.raises(ConnectionResetError),
     ):
         await camera.handle_async_mjpeg_stream("request")
-    viewer = opened.__enter__.return_value
-    still_stream.assert_awaited_once_with(
-        "request", viewer.async_next_jpeg, "image/jpeg", 0
-    )
+    still_stream.assert_awaited_once_with("request", ANY, "image/jpeg", 0)
     opened.__exit__.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_jpeg", "expected"),
+    [(None, [b"waking", b"live", None]), (b"live", [b"live", None])],
+)
+async def test_waking_picture_until_there_is_video(
+    camera, mock_coordinator, last_jpeg, expected
+) -> None:
+    live = mock_coordinator.live_stream
+    live.last_jpeg = last_jpeg
+    viewer = live.open.return_value.__enter__.return_value
+    viewer.async_next_jpeg = AsyncMock(side_effect=[b"live", None])
+    mock_coordinator.last_snapshot = b"old"  # must not pass for live video
+    mock_coordinator.hass.async_add_executor_job = AsyncMock(
+        side_effect=lambda func, *args: func(*args)
+    )
+    shown = []
+
+    async def still_stream(_request, next_jpeg, _content_type, _interval):
+        while (image := await next_jpeg()) is not None:
+            shown.append(image)
+        shown.append(None)
+
+    with (
+        patch.object(camera_module, "async_get_still_stream", still_stream),
+        patch.object(camera_module, "waking_jpeg", lambda: b"waking"),
+    ):
+        await camera.handle_async_mjpeg_stream("request")
+    assert shown == expected
+
+
+def test_waking_picture_is_a_jpeg() -> None:
+    image = pytest.importorskip("PIL.Image")
+    with image.open(io.BytesIO(waking_jpeg())) as picture:
+        assert picture.format == "JPEG"
+        assert picture.size == (1280, 720)

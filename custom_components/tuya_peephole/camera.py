@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import TuyaPeepholeCoordinator
 from .entity import TuyaPeepholeEntity
+from .placeholder import waking_jpeg
 
 
 async def async_setup_entry(
@@ -63,10 +64,28 @@ class TuyaPeepholeCamera(TuyaPeepholeEntity, Camera):
     async def handle_async_mjpeg_stream(
         self, request: web.Request
     ) -> web.StreamResponse | None:
-        """Wake the camera and serve its video until the viewer leaves."""
+        """Wake the camera and serve its video until the viewer leaves.
+
+        Starts with a "Waking camera" picture if there is no video yet. The
+        last snapshot could be mistaken for live video.
+        """
         if not self.available:
             return None
-        with self.coordinator.live_stream.open() as viewer:
+        live = self.coordinator.live_stream
+        with live.open() as viewer:
+            placeholder = None
+            if live.last_jpeg is None:
+                placeholder = await self.coordinator.hass.async_add_executor_job(
+                    waking_jpeg
+                )
+
+            async def next_jpeg() -> bytes | None:
+                nonlocal placeholder
+                if placeholder is not None:
+                    image, placeholder = placeholder, None
+                    return image
+                return await viewer.async_next_jpeg()
+
             return await async_get_still_stream(
-                request, viewer.async_next_jpeg, self.content_type, 0
+                request, next_jpeg, self.content_type, 0
             )

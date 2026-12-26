@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Self
 from .const import (
     LIVE_ASLEEP_SILENCE_TIMEOUT,
     LIVE_ATTEMPTS,
+    LIVE_FIRST_SILENCE_TIMEOUT,
     LIVE_IDLE_TIMEOUT,
     LIVE_SILENCE_TIMEOUT,
     SNAPSHOT_NO_FRAME_TIMEOUT,
@@ -225,7 +226,7 @@ class LiveStream:
                     if not await self._coordinator.async_wake_camera(force=True):
                         _LOGGER.debug("Live view: wake not confirmed, trying anyway")
                     session = LiveSession(self._coordinator, use_relays)
-                    if await self._async_run_session(session):
+                    if await self._async_run_session(session, first=failed == 0):
                         failed = 0
                         continue
                     failed += 1
@@ -245,13 +246,23 @@ class LiveStream:
                 self._task = None
                 self._finish()
 
-    async def _async_run_session(self, session: LiveSession) -> bool:
-        """Run one session to its end. Returns whether it delivered video."""
+    async def _async_run_session(self, session: LiveSession, first: bool) -> bool:
+        """Run one session to its end. Returns whether it delivered video.
+
+        Args:
+            session: The session to run.
+            first: Whether this is the first try since there was video.
+        """
         self._coordinator.api.invalidate_cache()  # auth tokens expire
         silence = (
             SNAPSHOT_RELAY_SILENCE_TIMEOUT
             if session.use_relays
             else LIVE_SILENCE_TIMEOUT
+        )
+        start_silence = (
+            LIVE_FIRST_SILENCE_TIMEOUT
+            if first and not session.use_relays
+            else silence
         )
         loop = asyncio.get_running_loop()
         delivered = False
@@ -282,9 +293,14 @@ class LiveStream:
                 if count != packets:
                     packets, last_packet = count, now
                 fell_asleep = was_awake and not self._camera_awake
+                if fell_asleep:
+                    max_silence = LIVE_ASLEEP_SILENCE_TIMEOUT
+                elif packets or delivered:
+                    max_silence = silence
+                else:
+                    max_silence = start_silence
                 if (
-                    now - last_packet
-                    >= (LIVE_ASLEEP_SILENCE_TIMEOUT if fell_asleep else silence)
+                    now - last_packet >= max_silence
                     or now - last_frame >= SNAPSHOT_NO_FRAME_TIMEOUT
                 ):
                     _LOGGER.debug(

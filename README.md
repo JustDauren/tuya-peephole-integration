@@ -57,7 +57,7 @@ Upgrading from an earlier version removes the entities this version no longer pr
 
 ### Live video
 
-The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more. Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves.
+The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more; until then the view says "Waking camera...". Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves.
 
 - **Every 2 minutes** the camera goes to sleep by itself, even while you watch. It is woken again for as long as the view is open; the picture stands still for about 10 to 20 seconds meanwhile.
 - **Battery:** the camera stays in use for as long as the view is open. A card with `camera_view: live` wakes it whenever its dashboard is open, so avoid that on a wall tablet. The default card only wakes it when you click it.
