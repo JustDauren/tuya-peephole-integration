@@ -1,0 +1,401 @@
+"""Tests for the shared live view (live_stream.py)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import ClassVar
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from custom_components.tuya_peephole import live_stream as ls
+from custom_components.tuya_peephole import snapshot
+from custom_components.tuya_peephole.coordinator import TuyaPeepholeCoordinator
+from custom_components.tuya_peephole.models import CameraState, TuyaMQTTMessage
+
+_WAIT = 2  # fails a test that would otherwise hang
+
+
+class _FakeSession:
+    """Stands in for LiveSession; tests feed it frames."""
+
+    created: ClassVar[list[_FakeSession]] = []
+    starts = True
+    connects = True
+    preset: ClassVar[list[list[str]]] = []  # frames for each new session
+
+    def __init__(self, coordinator, use_relays=False):
+        self.use_relays = use_relays
+        self.connected = False
+        self.ended = False
+        self.stopped = False
+        self.frames: asyncio.Queue = asyncio.Queue()
+        for frame in self.preset.pop(0) if self.preset else []:
+            self.frames.put_nowait(frame)
+        self.created.append(self)
+
+    async def async_start(self):
+        self.connected = self.connects
+        return self.starts
+
+    async def async_next_frame(self, timeout):
+        try:
+            return await asyncio.wait_for(self.frames.get(), 0.01)
+        except TimeoutError:
+            return None
+
+    async def async_video_packets(self):
+        return 0
+
+    async def async_stop(self):
+        await asyncio.sleep(0)
+        self.stopped = True
+
+
+@pytest.fixture
+def sessions():
+    _FakeSession.created = []
+    _FakeSession.preset = []
+    _FakeSession.starts = _FakeSession.connects = True
+    with (
+        patch.object(ls, "LiveSession", _FakeSession),
+        patch.object(ls, "frame_to_jpeg", lambda frame: f"jpeg-{frame}".encode()),
+        patch.object(ls, "LIVE_SILENCE_TIMEOUT", 0.05),
+        patch.object(ls, "SNAPSHOT_RELAY_SILENCE_TIMEOUT", 0.05),
+        patch.object(ls, "LIVE_IDLE_TIMEOUT", 0.03),
+    ):
+        yield _FakeSession.created
+
+
+@pytest.fixture
+def coordinator(mock_recording_coordinator):
+    coord = mock_recording_coordinator
+    coord.hass.async_create_background_task = (
+        lambda coro, name: asyncio.get_running_loop().create_task(coro)
+    )
+    coord.live_stream = ls.LiveStream(coord)
+    return coord
+
+
+async def _next(viewer):
+    return await asyncio.wait_for(viewer.async_next_jpeg(), _WAIT)
+
+
+async def _until(condition):
+    async with asyncio.timeout(_WAIT):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_viewers_share_one_session(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    with live.open() as first:
+        assert await _next(first) == b"jpeg-a"
+        with live.open() as second:  # starts with the newest picture
+            assert await _next(second) == b"jpeg-a"
+            sessions[0].frames.put_nowait("b")
+            assert await _next(first) == b"jpeg-b"
+            assert await _next(second) == b"jpeg-b"
+        assert live.active
+    assert len(sessions) == 1
+    await live.async_shutdown()
+    assert sessions[0].stopped
+    coordinator.async_wake_camera.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_disconnects_after_the_last_viewer(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    with live.open() as viewer:
+        await _next(viewer)
+    assert live.active  # for a moment, so reloading a page is quick
+    with live.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+        await asyncio.sleep(0.06)
+        assert live.active
+    await _until(lambda: sessions[0].stopped)
+    assert not live.active
+    assert live.last_jpeg is None
+    assert len(sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnects_when_video_stops(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"], ["b"]]
+    with live.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+        assert await _next(viewer) == b"jpeg-b"
+    assert sessions[0].stopped
+    assert not sessions[1].use_relays
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_video_marks_camera_asleep(coordinator, sessions) -> None:
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) is None
+    assert len(sessions) == ls.LIVE_ATTEMPTS
+    coordinator.mark_camera_asleep.assert_called_once()
+    assert not coordinator.live_stream.active
+
+
+@pytest.mark.asyncio
+async def test_failed_connection_uses_relays_and_does_not_blame_sleep(
+    coordinator, sessions
+) -> None:
+    _FakeSession.starts = _FakeSession.connects = False
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) is None
+    assert [s.use_relays for s in sessions] == [False, True, True]
+    coordinator.mark_camera_asleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_wakes_the_camera_before_connecting(coordinator, sessions) -> None:
+    coordinator.camera_state = CameraState.SLEEPING
+
+    async def wake(force):
+        assert sessions == []
+        coordinator.camera_state = CameraState.AWAKE
+        return True
+
+    coordinator.async_wake_camera.side_effect = wake
+    _FakeSession.preset = [["a"]]
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_connects_when_wake_is_not_confirmed(coordinator, sessions) -> None:
+    coordinator.camera_state = CameraState.SLEEPING
+    coordinator.async_wake_camera.return_value = False
+    _FakeSession.preset = [["a"]]
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_wakes_again_when_camera_sleeps_while_watched(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    monkeypatch.setattr(ls, "LIVE_ASLEEP_SILENCE_TIMEOUT", 0.03)
+
+    async def wake(force):
+        coordinator.camera_state = CameraState.AWAKE
+        return True
+
+    coordinator.async_wake_camera.side_effect = wake
+    _FakeSession.preset = [["a"], ["b"]]
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+        coordinator.camera_state = CameraState.SLEEPING
+        assert await _next(viewer) == b"jpeg-b"
+    assert sessions[0].stopped
+    assert coordinator.async_wake_camera.await_count == 2
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sleep_message_does_not_interrupt_running_video(
+    coordinator, sessions, monkeypatch
+) -> None:
+    """A reported link change only suggests that the camera sleeps."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    monkeypatch.setattr(ls, "LIVE_ASLEEP_SILENCE_TIMEOUT", 0.2)
+    _FakeSession.preset = [["a"]]
+    with coordinator.live_stream.open() as viewer:
+        await _next(viewer)
+        coordinator.camera_state = CameraState.SLEEPING
+        for i in range(10):
+            await asyncio.sleep(0.03)
+            sessions[0].frames.put_nowait(i)
+            assert await _next(viewer) == f"jpeg-{i}".encode()
+    assert len(sessions) == 1
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_wake_after_the_viewer_left(coordinator, sessions) -> None:
+    started = asyncio.Event()
+
+    async def wake(force):
+        started.set()
+        await asyncio.sleep(_WAIT)
+
+    coordinator.async_wake_camera.side_effect = wake
+    live = coordinator.live_stream
+    with live.open():
+        await asyncio.wait_for(started.wait(), _WAIT)
+    await _until(lambda: not live.active)
+    await _until(lambda: not coordinator.camera_lock.locked())
+    assert sessions == []
+
+
+@pytest.mark.asyncio
+async def test_ends_without_mqtt(coordinator, sessions) -> None:
+    coordinator.mqtt_client.is_connected = False
+    with coordinator.live_stream.open() as viewer:
+        assert await _next(viewer) is None
+    assert sessions == []
+    coordinator.async_wake_camera.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_ends_viewers_for_good(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    with live.open() as viewer:
+        await _next(viewer)
+        await live.async_shutdown()
+        assert await _next(viewer) is None
+    with live.open() as viewer:
+        assert await _next(viewer) is None
+    assert len(sessions) == 1
+
+
+# --- Sharing the camera with snapshots ---
+
+
+@pytest.mark.asyncio
+async def test_snapshot_uses_a_new_live_picture(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    _FakeSession.preset = [["old"]]
+    with live.open() as viewer:
+        await _next(viewer)
+        with patch.object(snapshot, "AIORTC_AVAILABLE", True):
+            task = asyncio.create_task(snapshot.async_capture_snapshot(coordinator))
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            sessions[0].frames.put_nowait("new")
+            assert await asyncio.wait_for(task, _WAIT) == b"jpeg-new"
+    assert len(sessions) == 1
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_goes_before_a_reconnecting_viewer(
+    coordinator, sessions
+) -> None:
+    """Without a live picture the snapshot takes over the camera, even if a
+    viewer reconnects at once; the viewer connects afterwards."""
+    live = coordinator.live_stream
+    order = []
+
+    async def capture(_coordinator):
+        assert sessions[0].stopped
+        order.append(len(sessions))
+        return b"own"
+
+    with (
+        patch.object(snapshot, "AIORTC_AVAILABLE", True),
+        patch.object(snapshot, "SNAPSHOT_NO_FRAME_TIMEOUT", 0.02),
+        patch.object(snapshot, "_async_capture_from_stream", capture),
+        live.open() as viewer,
+    ):
+        await _until(lambda: sessions)
+        task = asyncio.create_task(snapshot.async_capture_snapshot(coordinator))
+        assert await _next(viewer) is None
+        _FakeSession.preset = [["again"]]
+        with live.open() as again:
+            assert await asyncio.wait_for(task, _WAIT) == b"own"
+            assert await _next(again) == b"jpeg-again"
+    assert order == [1]
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_view_waits_for_a_snapshot(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    await coordinator.camera_lock.acquire()  # a snapshot is running
+    with live.open() as viewer:
+        await asyncio.sleep(0.02)
+        assert sessions == []
+        coordinator.camera_lock.release()
+        assert await _next(viewer) == b"jpeg-a"
+    await live.async_shutdown()
+
+
+# --- LiveSession ---
+
+
+class _Track:
+    def __init__(self, frames):
+        self._frames = list(frames)
+
+    async def recv(self):
+        if self._frames:
+            return self._frames.pop(0)
+        raise ConnectionError("track ended")
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_newest_frame(mock_recording_coordinator) -> None:
+    session = ls.LiveSession(mock_recording_coordinator)
+    await session._async_on_video_track(_Track(["a", "b", "c"]))
+    await asyncio.sleep(0)
+    assert await session.async_next_frame(1) == "c"
+    assert await session.async_next_frame(0.01) is None
+    assert session.ended
+
+
+# --- Missed sleep messages ---
+
+
+def _online(**extra) -> TuyaMQTTMessage:
+    data = {"online": True, "lastOnlineChangeTime": 1, **extra}
+    return TuyaMQTTMessage.parse(
+        "t", json.dumps({"protocol": 1, "data": data}).encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (_online(), CameraState.SLEEPING),
+        (_online(lowPowerConnect=False), CameraState.AWAKE),
+    ],
+)
+def test_link_change_ends_awake_state(
+    mock_hass_with_loop, message, expected
+) -> None:
+    coord = TuyaPeepholeCoordinator(mock_hass_with_loop, None, "dev", "key")
+    coord._camera_state = CameraState.AWAKE
+    coord._handle_mqtt_message(message)
+    assert coord.camera_state is expected
+
+
+def test_link_change_does_not_interrupt_waking(mock_hass_with_loop) -> None:
+    coord = TuyaPeepholeCoordinator(mock_hass_with_loop, None, "dev", "key")
+    coord._camera_state = CameraState.WAKING
+    coord._handle_mqtt_message(_online())
+    assert coord.camera_state is CameraState.WAKING
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wake_resets_the_state(mock_hass_with_loop) -> None:
+    """A viewer that leaves during the wake must not leave it WAKING."""
+    api = MagicMock(cached_webrtc_config=None)
+    coord = TuyaPeepholeCoordinator(mock_hass_with_loop, api, "dev", "key")
+    coord.mqtt_client = MagicMock(is_connected=True)
+    with patch(
+        "custom_components.tuya_peephole.coordinator.async_call_later"
+    ) as call_later:
+        task = asyncio.create_task(coord.async_wake_camera(force=True))
+        await asyncio.sleep(0.01)
+        assert coord.camera_state is CameraState.WAKING
+        task.cancel()
+        await asyncio.wait({task})
+    assert coord.camera_state is CameraState.SLEEPING
+    call_later.assert_called_once()  # ends the wake cooldown

@@ -28,6 +28,7 @@ from .const import (
     WAKE_RESEND_INTERVAL,
     WAKE_TIMEOUT,
 )
+from .live_stream import LiveStream
 from .models import CameraState, TuyaMQTTMessage
 from .mqtt import TuyaMQTTClient
 
@@ -112,6 +113,10 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # which the asyncio socket-callback integration does not use)
         self._reconnect_task: asyncio.Task[None] | None = None
         self._shutting_down = False
+
+        # Held while a WebRTC session is open: the camera serves one at a time
+        self.camera_lock = asyncio.Lock()
+        self.live_stream = LiveStream(self)
 
         # Last snapshot (JPEG) grabbed from the WebRTC stream
         # Result of the capture in progress, shared with callers that arrive
@@ -225,6 +230,8 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.info("Camera wake confirmed via MQTT")
             self._camera_state = CameraState.AWAKE
             self._awake_event.set()
+        elif message.is_link_change:
+            self.mark_camera_asleep("cloud link changed")
 
         if message.is_motion:
             self._motion_detected = True
@@ -301,6 +308,18 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._wake_cooldown = True
         self.async_set_updated_data(self._build_state_dict())
 
+        try:
+            return await self._async_send_wake_until_awake()
+        finally:
+            # Also when cancelled, as when a live viewer leaves early
+            if self._camera_state == CameraState.WAKING:
+                self._camera_state = CameraState.SLEEPING
+                self.async_set_updated_data(self._build_state_dict())
+            # Schedule cooldown reset
+            async_call_later(self.hass, WAKE_COOLDOWN, self._reset_cooldown)
+
+    async def _async_send_wake_until_awake(self) -> bool:
+        """Send wake packets until the camera reports awake or time is up."""
         self._awake_event.clear()
         self._sleep_event.clear()
 
@@ -366,12 +385,6 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Camera wake timed out after %ds", WAKE_TIMEOUT
             )
-            self._camera_state = CameraState.SLEEPING
-            self.async_set_updated_data(self._build_state_dict())
-
-        # Schedule cooldown reset
-        async_call_later(self.hass, WAKE_COOLDOWN, self._reset_cooldown)
-
         return result
 
     def _publish_wake(self) -> None:
@@ -505,11 +518,26 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._motion_clear_unsub()
             self._motion_clear_unsub = None
 
+        # Before MQTT, which carries the hang-up message to the camera
+        await self.live_stream.async_shutdown()
+
         if self.mqtt_client is not None:
             await self.mqtt_client.async_disconnect()
             self.mqtt_client = None
 
         _LOGGER.debug("Coordinator teardown complete for %s", self.device_id)
+
+    @callback
+    def mark_camera_asleep(self, reason: str) -> None:
+        """Stop assuming the camera is awake until it says so again.
+
+        Its sleep messages are sometimes never delivered.
+        """
+        if self._camera_state == CameraState.AWAKE:
+            _LOGGER.debug("Camera may be asleep (%s)", reason)
+            self._camera_state = CameraState.SLEEPING
+            self._awake_event.clear()
+            self.async_set_updated_data(self._build_state_dict())
 
     @property
     def camera_state(self) -> CameraState:

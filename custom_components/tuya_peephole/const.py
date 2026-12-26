@@ -65,3 +65,14 @@ SNAPSHOT_RELAY_SILENCE_TIMEOUT = 20
 SNAPSHOT_NO_FRAME_TIMEOUT = 24
 SNAPSHOT_STALL_TIMEOUT = 1.0  # seconds without a new frame: take the last one
 SNAPSHOT_SKIP_FRAMES = 5  # decoded frames to skip while the stream settles
+
+# Live view settings
+LIVE_ATTEMPTS = 3  # streams in a row without video before giving up
+LIVE_IDLE_TIMEOUT = 5  # seconds to stay connected after the last viewer left
+# Reconnect when no packets come in for this long. Longer than for snapshots:
+# on weak Wi-Fi video takes ~7 s to start and pauses for several seconds.
+LIVE_SILENCE_TIMEOUT = 15
+# Reconnect sooner if the camera also seems to have fallen asleep, which it
+# does ~2 minutes after each wake, even while streaming. Not at once: a link
+# change reported by Tuya only suggests that it sleeps.
+LIVE_ASLEEP_SILENCE_TIMEOUT = 3

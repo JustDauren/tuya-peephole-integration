@@ -732,6 +732,7 @@ class _MockCamera:
 
     def __init__(self):
         self.hass = None
+        self.content_type = "image/jpeg"
 
     async def async_camera_image(self, width=None, height=None):
         return None
@@ -743,6 +744,7 @@ class _MockCameraEntityFeature:
     STREAM = 1
 
 
+_mock_ha_camera.async_get_still_stream = AsyncMock()  # type: ignore[attr-defined]
 _mock_ha_camera.Camera = _MockCamera  # type: ignore[attr-defined]
 _mock_ha_camera.CameraEntityFeature = _MockCameraEntityFeature()  # type: ignore[attr-defined]
 sys.modules["homeassistant.components.camera"] = _mock_ha_camera
@@ -1039,6 +1041,9 @@ def mock_coordinator(mock_hass_with_loop, mock_mqtt_client):
     }
     coordinator.camera_state = CameraState.SLEEPING
     coordinator.async_wake_camera = AsyncMock(return_value=True)
+    coordinator.camera_lock = asyncio.Lock()
+    coordinator.live_stream.active = False
+    coordinator.live_stream.last_jpeg = None
     coordinator.async_fetch_events = AsyncMock(return_value=[])
     coordinator.async_teardown = AsyncMock()
     return coordinator

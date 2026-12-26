@@ -1,9 +1,8 @@
 """Server-side aiortc WebRTC session to the camera.
 
-Creates an independent RTCPeerConnection inside Home Assistant (separate
-from the SDP proxy camera entity, which relays to the browser), negotiates
-SDP offer/answer via MQTT protocol 302, and hands the received video track
-to a subclass. Used by snapshots (one decoded frame).
+Creates an RTCPeerConnection inside Home Assistant, negotiates SDP
+offer/answer via MQTT protocol 302, and hands the received video track to a
+subclass. Used by snapshots (one decoded frame) and the live view.
 """
 
 from __future__ import annotations
@@ -444,7 +443,7 @@ class ServerWebRTCSession:
                 starts sooner, so this is for networks that block that.
         """
         self._coordinator = coordinator
-        self._use_relays = use_relays
+        self.use_relays = use_relays
         self._receiver: Any = None  # RTCRtpReceiver of the video
         self.connected = False  # whether the PeerConnection ever connected
         self._pc: Any = None  # RTCPeerConnection (typed as Any for optional dep)
@@ -518,7 +517,7 @@ class ServerWebRTCSession:
             config = RTCConfiguration(
                 iceServers=(
                     build_aiortc_ice_servers(p2p_ices)
-                    if self._use_relays
+                    if self.use_relays
                     else []  # None would make aiortc use a default server
                 )
             )
@@ -660,7 +659,7 @@ class ServerWebRTCSession:
             if not self._started:
                 await self.async_stop()
 
-    async def _async_video_packets(self) -> int:
+    async def async_video_packets(self) -> int:
         """Return how many video packets have arrived so far."""
         if self._receiver is None:
             return 0

@@ -296,4 +296,4 @@ class TestStaleEntityCleanup:
             _async_remove_stale_entities(MagicMock(), mock_config_entry)
 
         removed = [c.args[0] for c in registry.async_remove.call_args_list]
-        assert removed == ["x.camera", "x.signal_strength", "x.wake_camera"]
+        assert removed == ["x.signal_strength", "x.wake_camera"]

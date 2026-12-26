@@ -1,7 +1,7 @@
 """Image entity for the Tuya Peephole Camera integration.
 
 Holds the last snapshot captured by the Snapshot button. The camera entity
-only does live video; still images live here.
+is for live video.
 """
 
 from __future__ import annotations

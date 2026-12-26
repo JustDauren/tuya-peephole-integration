@@ -141,7 +141,7 @@ class TestSnapshotSessionFrames:
         from custom_components.tuya_peephole import snapshot
 
         session = snapshot.SnapshotSession(coordinator)
-        session._async_video_packets = AsyncMock(side_effect=packet_counts)
+        session.async_video_packets = AsyncMock(side_effect=packet_counts)
         real_wait_for = asyncio.wait_for
 
         async def fast_wait_for(awaitable, delay):
@@ -196,7 +196,7 @@ class TestSnapshotSessionFrames:
         from custom_components.tuya_peephole.snapshot import SnapshotSession
 
         session = SnapshotSession(mock_recording_coordinator)
-        assert await session._async_video_packets() == 0
+        assert await session.async_video_packets() == 0
         session._receiver = MagicMock()
         session._receiver.getStats = AsyncMock(
             return_value={
@@ -204,7 +204,7 @@ class TestSnapshotSessionFrames:
                 "b": MagicMock(type="inbound-rtp", packetsReceived=3),
             }
         )
-        assert await session._async_video_packets() == 3
+        assert await session.async_video_packets() == 3
 
     @pytest.mark.asyncio
     async def test_no_frames_returns_none(self, mock_recording_coordinator) -> None:

@@ -1,7 +1,7 @@
 """Tuya Peephole Camera integration for Home Assistant.
 
 Sets up the coordinator, forwards the entity platforms (motion sensor,
-snapshot button, snapshot image and battery sensor), and
+live camera, snapshot button, snapshot image and battery sensor), and
 manages token refresh and clean teardown.
 """
 
@@ -39,15 +39,15 @@ TOKEN_REFRESH_INTERVAL = timedelta(hours=TOKEN_REFRESH_HOURS)
 PLATFORMS = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
+    Platform.CAMERA,
     Platform.IMAGE,
     Platform.SENSOR,
 ]
 
-# Unique id suffixes of entities that earlier versions created (live view, doorbell,
+# Unique id suffixes of entities that earlier versions created (doorbell,
 # signal sensor, awake sensor, wake button). Their registry entries
 # are removed so they don't linger as unavailable.
 REMOVED_ENTITY_KEYS = (
-    "camera",
     "doorbell",
     "signal_strength",
     "camera_awake",

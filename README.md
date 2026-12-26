@@ -4,12 +4,13 @@ Custom Home Assistant integration for battery-powered Wi-Fi peephole cameras bas
 
 ## Features
 
+- **Live Video** — watch the camera in any browser; opening the view wakes it
 - **Motion Detection** — Real-time motion alerts via MQTT push (no polling)
 - **Snapshot** — On-demand image: a button wakes the camera, grabs one frame from its WebRTC stream and shows it in an `image` entity (no automatic captures, to save battery)
 - **Battery level** — as last reported by the camera
 - **Re-auth** — Update credentials without removing the integration
 
-Live video, motion recording, the recordings browser, the doorbell event and the signal sensor were removed in 0.5.0. That version lives on in the [`video`](../../tree/video) branch.
+Motion recording, the recordings browser, the doorbell event and the signal sensor were removed in 0.5.0. That version lives on in the [`video`](../../tree/video) branch.
 
 ## Why This Integration?
 
@@ -46,18 +47,29 @@ Copy `custom_components/tuya_peephole/` to your HA `config/custom_components/` d
 
 | Entity | Type | Description |
 |--------|------|-------------|
+| `camera.tuya_peephole_camera` | Camera | Live video; wakes the camera when opened |
 | `binary_sensor.tuya_peephole_motion` | Binary Sensor | Motion detection |
 | `button.tuya_peephole_snapshot` | Button | Wake the camera and grab one frame from the stream into the snapshot image |
 | `image.tuya_peephole_snapshot` | Image | Last snapshot; its state is the capture time |
 | `sensor.tuya_peephole_battery` | Sensor | Battery level; only updates while the camera is awake |
 
-Upgrading from an earlier version removes the entities this version no longer provides (camera, doorbell, signal strength, camera awake, wake button) from the entity registry.
+Upgrading from an earlier version removes the entities this version no longer provides (doorbell, signal strength, camera awake, wake button) from the entity registry.
+
+### Live video
+
+The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more. Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves.
+
+- **Every 2 minutes** the camera goes to sleep by itself, even while you watch. It is woken again for as long as the view is open; the picture stands still for about 10 to 20 seconds meanwhile.
+- **Battery:** the camera stays in use for as long as the view is open. A card with `camera_view: live` wakes it whenever its dashboard is open, so avoid that on a wall tablet. The default card only wakes it when you click it.
+- **Wi-Fi:** the picture is only as smooth as the camera's connection. On a good link expect about 7 pictures per second. On a weak link expect a wait of up to a minute, a few pictures per second or fewer, and pauses.
+- **Freezes:** after a lost packet the picture can stand still for up to about 13 seconds, until the camera sends its next full picture.
+- The video is MJPEG, so `camera.record` and casting are not supported.
 
 ## Technical Details
 
 - Uses **Tuya Smart App API** (`protect-eu.ismartlife.me`) — no IoT Platform quota limits
 - **MQTT** for real-time events, camera wake and WebRTC signaling (push-only, no polling)
-- **aiortc** for the short server-side WebRTC session that grabs a snapshot frame
+- **aiortc** for the server-side WebRTC session behind snapshots and live video. Browsers cannot play the camera's video directly (H.265 labelled as H.264), so Home Assistant decodes it and serves MJPEG
 - **paho-mqtt 2.1** with AsyncioHelper pattern for HA event loop integration
 
 ## Requirements

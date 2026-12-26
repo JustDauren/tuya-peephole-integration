@@ -98,7 +98,7 @@ class SnapshotSession(ServerWebRTCSession):
         """
         silence = (
             SNAPSHOT_RELAY_SILENCE_TIMEOUT
-            if self._use_relays
+            if self.use_relays
             else SNAPSHOT_SILENCE_TIMEOUT
         )
         loop = asyncio.get_running_loop()
@@ -120,7 +120,7 @@ class SnapshotSession(ServerWebRTCSession):
                 )
                 break
             except TimeoutError:
-                count = await self._async_video_packets()
+                count = await self.async_video_packets()
                 if count != packets:
                     packets, last_packet = count, loop.time()
         return self._latest_frame
@@ -146,7 +146,10 @@ def frame_to_jpeg(frame: Any) -> bytes:
 async def async_capture_snapshot(
     coordinator: TuyaPeepholeCoordinator,
 ) -> bytes | None:
-    """Wake the camera, grab one frame over WebRTC, and return it as JPEG.
+    """Return a fresh picture from the camera as JPEG.
+
+    Takes it from the live view if that is running, since the camera serves
+    only one stream at a time, and otherwise opens a stream of its own.
 
     Returns None if aiortc is missing, the camera does not answer, or no
     frame arrives on any of SNAPSHOT_ATTEMPTS streams.
@@ -155,6 +158,31 @@ async def async_capture_snapshot(
         _LOGGER.error("aiortc is not installed -- cannot capture snapshot")
         return None
 
+    live = coordinator.live_stream
+    if live.active:
+        image = None
+        with live.open(fresh=True) as viewer:
+            try:
+                image = await asyncio.wait_for(
+                    viewer.async_next_jpeg(), SNAPSHOT_NO_FRAME_TIMEOUT
+                )
+            except TimeoutError:
+                pass
+        if image is not None:
+            _LOGGER.debug("Snapshot taken from the live view")
+            return image
+        # No await before taking the lock: a viewer that reconnects must queue
+        # behind this snapshot
+        live.stop()
+
+    async with coordinator.camera_lock:
+        return await _async_capture_from_stream(coordinator)
+
+
+async def _async_capture_from_stream(
+    coordinator: TuyaPeepholeCoordinator,
+) -> bytes | None:
+    """Wake the camera and grab one frame over a WebRTC session of its own."""
     # Same flow as the official app's live view: always send the CRC32 wake before an offer,
     # and fetch fresh WebRTC config because auth tokens expire.
     if not await coordinator.async_wake_camera(force=True):

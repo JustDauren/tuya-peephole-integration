@@ -1,0 +1,72 @@
+"""Camera entity for the Tuya Peephole Camera integration.
+
+Live view as MJPEG. Opening it wakes the camera (see live_stream.py); the
+still pictures that dashboards poll never do.
+"""
+
+from __future__ import annotations
+
+from aiohttp import web
+from homeassistant.components.camera import Camera, async_get_still_stream
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import DOMAIN
+from .coordinator import TuyaPeepholeCoordinator
+from .entity import TuyaPeepholeEntity
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up the Tuya Peephole camera entity."""
+    coordinator: TuyaPeepholeCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([TuyaPeepholeCamera(coordinator)])
+
+
+class TuyaPeepholeCamera(TuyaPeepholeEntity, Camera):
+    """The camera's live video.
+
+    Without CameraEntityFeature.STREAM the frontend plays the MJPEG stream.
+    """
+
+    def __init__(self, coordinator: TuyaPeepholeCoordinator) -> None:
+        """Initialize the camera entity.
+
+        Args:
+            coordinator: The Tuya Peephole coordinator instance.
+        """
+        TuyaPeepholeEntity.__init__(self, coordinator, "camera", "Camera")
+        Camera.__init__(self)
+
+    @property
+    def is_streaming(self) -> bool:
+        """Return True while someone is watching."""
+        return self.coordinator.live_stream.active
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """Return the newest live picture, or else the last snapshot.
+
+        Dashboards call this every few seconds, so it never opens a stream
+        or wakes the camera.
+        """
+        return (
+            self.coordinator.live_stream.last_jpeg
+            or self.coordinator.last_snapshot
+        )
+
+    async def handle_async_mjpeg_stream(
+        self, request: web.Request
+    ) -> web.StreamResponse | None:
+        """Wake the camera and serve its video until the viewer leaves."""
+        if not self.available:
+            return None
+        with self.coordinator.live_stream.open() as viewer:
+            return await async_get_still_stream(
+                request, viewer.async_next_jpeg, self.content_type, 0
+            )
