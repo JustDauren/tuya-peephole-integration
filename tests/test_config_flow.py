@@ -260,3 +260,30 @@ class TestConfigFlowStructure:
 
         source = inspect.getsource(config_flow)
         assert "REGION_NAMES" in source, "Config flow must use REGION_NAMES for dropdown"
+
+
+class TestOptionsFlow:
+    """Test the options flow."""
+
+    @pytest.mark.asyncio
+    async def test_shows_current_value_and_saves(self) -> None:
+        entry = MagicMock(options={"stream_on_motion": True})
+        flow = _get_config_flow_class().async_get_options_flow(entry)
+
+        form = await flow.async_step_init()
+        assert form["step_id"] == "init"
+        assert form["data_schema"]({}) == {"stream_on_motion": True}
+
+        result = await flow.async_step_init({"stream_on_motion": False})
+        assert result["type"] == "create_entry"
+        assert result["data"] == {"stream_on_motion": False}
+
+    @pytest.mark.asyncio
+    async def test_change_applies_without_reload(self) -> None:
+        from custom_components.tuya_peephole import _async_options_updated
+
+        coordinator = MagicMock(stream_on_motion=False)
+        hass = MagicMock(data={DOMAIN: {"id": coordinator}})
+        entry = MagicMock(entry_id="id", options={"stream_on_motion": True})
+        await _async_options_updated(hass, entry)
+        assert coordinator.stream_on_motion is True

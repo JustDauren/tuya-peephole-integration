@@ -45,7 +45,7 @@ class TuyaPeepholeCamera(TuyaPeepholeEntity, Camera):
 
     @property
     def is_streaming(self) -> bool:
-        """Return True while someone is watching."""
+        """Return True while the live stream is open."""
         return self.coordinator.live_stream.active
 
     async def async_camera_image(

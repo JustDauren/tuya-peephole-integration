@@ -162,12 +162,18 @@ async def async_capture_snapshot(
     if live.active:
         image = None
         with live.open(fresh=True) as viewer:
-            try:
-                image = await asyncio.wait_for(
-                    viewer.async_next_jpeg(), SNAPSHOT_NO_FRAME_TIMEOUT
-                )
-            except TimeoutError:
-                pass
+            # Skips the first pictures of a new stream, like SnapshotSession
+            timeout = SNAPSHOT_NO_FRAME_TIMEOUT
+            while image is None or not live.settled:
+                try:
+                    newer = await asyncio.wait_for(
+                        viewer.async_next_jpeg(), timeout
+                    )
+                except TimeoutError:
+                    break
+                if newer is None:
+                    break
+                image, timeout = newer, SNAPSHOT_STALL_TIMEOUT
         if image is not None:
             _LOGGER.debug("Snapshot taken from the live view")
             return image
@@ -184,10 +190,10 @@ async def _async_capture_from_stream(
 ) -> bytes | None:
     """Wake the camera and grab one frame over a WebRTC session of its own."""
     # Same flow as the official app's live view: always send the CRC32 wake before an offer,
-    # and fetch fresh WebRTC config because auth tokens expire.
+    # and use fresh WebRTC config because auth tokens expire.
     if not await coordinator.async_wake_camera(force=True):
         _LOGGER.warning("Camera did not confirm wake, trying snapshot anyway")
-    coordinator.api.invalidate_cache()
+    await coordinator.async_prepare_webrtc_config()
 
     frame = None
     use_relays = False

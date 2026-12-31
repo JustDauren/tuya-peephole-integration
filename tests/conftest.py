@@ -342,8 +342,11 @@ class _MockConfigEntry:
 class _MockOptionsFlow:
     """Mock OptionsFlow."""
 
-    def __init__(self, config_entry):
-        self.config_entry = config_entry
+    def async_create_entry(self, *, title: str = "", data: dict) -> dict:
+        return {"type": "create_entry", "title": title, "data": data}
+
+    def async_show_form(self, *, step_id: str, data_schema: object = None) -> dict:
+        return {"type": "form", "step_id": step_id, "data_schema": data_schema}
 
 
 class _MockOptionsFlowWithConfigEntry:
@@ -1041,6 +1044,7 @@ def mock_coordinator(mock_hass_with_loop, mock_mqtt_client):
     }
     coordinator.camera_state = CameraState.SLEEPING
     coordinator.async_wake_camera = AsyncMock(return_value=True)
+    coordinator.async_prepare_webrtc_config = AsyncMock()
     coordinator.camera_lock = asyncio.Lock()
     coordinator.live_stream.active = False
     coordinator.live_stream.last_jpeg = None

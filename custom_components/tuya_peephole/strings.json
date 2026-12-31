@@ -50,5 +50,18 @@
       "device_not_found": "Selected device not found. Try again.",
       "unknown": "Unexpected error. Check logs for details."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options",
+        "data": {
+          "stream_on_motion": "Open the video stream on motion"
+        },
+        "data_description": {
+          "stream_on_motion": "Live view and snapshots start sooner after motion. Uses more battery: the stream stays open for up to a minute after each motion event."
+        }
+      }
+    }
   }
 }

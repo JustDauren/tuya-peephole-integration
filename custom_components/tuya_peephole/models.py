@@ -181,6 +181,19 @@ class TuyaMQTTMessage:
         )
 
     @property
+    def sent_at(self) -> int | None:
+        """Return when the message was sent (epoch seconds), if it says so."""
+        value = self._json.get("t") if isinstance(self._json, dict) else None
+        return value if type(value) is int else None
+
+    @property
+    def link_changed_at(self) -> int | None:
+        """Return when the cloud link changed (epoch seconds), if reported."""
+        data = self._json.get("data") if isinstance(self._json, dict) else None
+        value = data.get("lastOnlineChangeTime") if isinstance(data, dict) else None
+        return value // 1000 if type(value) is int else None
+
+    @property
     def is_motion(self) -> bool:
         """Check if this message indicates a motion/PIR event.
 

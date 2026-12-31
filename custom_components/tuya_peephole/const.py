@@ -28,10 +28,16 @@ REGION_NAMES: dict[str, str] = {
     "in": "India",
 }
 
+# Options
+CONF_STREAM_ON_MOTION = "stream_on_motion"
+
 # API settings
 API_TIMEOUT = 15  # seconds per HTTP request
 TOKEN_REFRESH_HOURS = 6  # proactive refresh before expiry
 MQTT_WEBRTC_CACHE_TTL = 300  # 5-minute cache for MQTT/WebRTC config
+# WebRTC config fetched when the camera wakes is used for the next stream only
+# within this many seconds, because its auth token expires
+WEBRTC_PREFETCH_MAX_AGE = 60
 
 # MQTT settings
 CONF_LOCAL_KEY = "local_key"
@@ -80,3 +86,5 @@ LIVE_FIRST_SILENCE_TIMEOUT = 8
 # does ~2 minutes after each wake, even while streaming. Not at once: a link
 # change reported by Tuya only suggests that it sleeps.
 LIVE_ASLEEP_SILENCE_TIMEOUT = 3
+# How long a stream opened on motion waits for a viewer (optional feature)
+MOTION_STREAM_DURATION = 60  # seconds

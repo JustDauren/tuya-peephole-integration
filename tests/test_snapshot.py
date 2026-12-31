@@ -270,7 +270,7 @@ class TestAsyncCaptureSnapshot:
 
         assert image == b"\xff\xd8jpeg"
         coord.async_wake_camera.assert_awaited_once_with(force=True)
-        coord.api.invalidate_cache.assert_called_once()
+        coord.async_prepare_webrtc_config.assert_awaited_once()
         session.async_stop.assert_awaited_once()
 
     @pytest.mark.asyncio

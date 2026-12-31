@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import ClassVar
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -30,6 +30,7 @@ class _FakeSession:
         self.connected = False
         self.ended = False
         self.stopped = False
+        self.decoded = 100
         self.frames: asyncio.Queue = asyncio.Queue()
         for frame in self.preset.pop(0) if self.preset else []:
             self.frames.put_nowait(frame)
@@ -443,3 +444,190 @@ async def test_cancelled_wake_resets_the_state(mock_hass_with_loop) -> None:
         await asyncio.wait({task})
     assert coord.camera_state is CameraState.SLEEPING
     call_later.assert_called_once()  # ends the wake cooldown
+
+
+# --- Opening the stream on motion ---
+
+
+@pytest.mark.asyncio
+async def test_warm_up_is_ready_for_a_viewer(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    live.warm_up(10)
+    await _until(lambda: live.last_jpeg)
+    with live.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+        live._end_warm_up()
+        await asyncio.sleep(0.06)
+        assert live.active  # the viewer keeps it
+    await _until(lambda: not live.active)
+    assert len(sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_up_ends_by_itself(coordinator, sessions, monkeypatch) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    live.warm_up(0.05)
+    await asyncio.sleep(0.03)
+    live.warm_up(0.05)  # more motion
+    await asyncio.sleep(0.04)
+    assert live._warm is not None
+    await _until(lambda: not live.active)
+    await _until(lambda: sessions[0].stopped)
+    assert len(sessions) == 1
+    assert live._viewers == set()
+
+
+@pytest.mark.asyncio
+async def test_warm_up_does_not_wake_a_sleeping_camera(coordinator, sessions) -> None:
+    coordinator.camera_state = CameraState.SLEEPING
+    live = coordinator.live_stream
+    live.warm_up(10)
+    await _until(lambda: not live.active)
+    coordinator.async_wake_camera.assert_not_called()
+    assert sessions == []
+    assert live._warm is None
+
+
+@pytest.mark.asyncio
+async def test_warm_up_does_not_reconnect_for_nobody(coordinator, sessions) -> None:
+    """Also when the sleep message was lost, so the camera seems awake."""
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"]]
+    live.warm_up(10)
+    await _until(lambda: not live.active)
+    assert len(sessions) == 1
+    coordinator.async_wake_camera.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_warm_up_after_shutdown_does_nothing(coordinator, sessions) -> None:
+    live = coordinator.live_stream
+    live.warm_up(10)
+    await live.async_shutdown()
+    assert live._warm is None
+    assert live._warm_handle is None
+    live.warm_up(10)
+    assert not live.active
+
+
+@pytest.mark.asyncio
+async def test_snapshot_skips_the_first_frames_of_a_warm_stream(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    live = coordinator.live_stream
+    live.warm_up(10)
+    await _until(lambda: sessions)
+    session = sessions[0]
+    with patch.object(snapshot, "AIORTC_AVAILABLE", True):
+        task = asyncio.create_task(snapshot.async_capture_snapshot(coordinator))
+        session.decoded = 1
+        session.frames.put_nowait("grey")
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        session.decoded = 6
+        session.frames.put_nowait("good")
+        assert await asyncio.wait_for(task, _WAIT) == b"jpeg-good"
+    assert len(sessions) == 1
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_takes_the_newest_picture_when_video_stalls(
+    coordinator, sessions, monkeypatch
+) -> None:
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    monkeypatch.setattr(snapshot, "SNAPSHOT_STALL_TIMEOUT", 0.05)
+    live = coordinator.live_stream
+    live.warm_up(10)
+    await _until(lambda: sessions)
+    sessions[0].decoded = 2
+    with patch.object(snapshot, "AIORTC_AVAILABLE", True):
+        task = asyncio.create_task(snapshot.async_capture_snapshot(coordinator))
+        await asyncio.sleep(0.01)
+        sessions[0].frames.put_nowait("only")
+        assert await asyncio.wait_for(task, _WAIT) == b"jpeg-only"
+    await live.async_shutdown()
+
+
+_WAKE_T = 1794740288
+
+
+def _motion() -> TuyaMQTTMessage:
+    value = "eyJjbWQiOiJpcGNfbW90aW9uIiwiYWxhcm0iOnRydWV9"
+    payload = {"protocol": 4, "t": _WAKE_T, "data": {"dps": {"212": value}}}
+    return TuyaMQTTMessage.parse("t", json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_motion_opens_the_stream_if_enabled(mock_hass_with_loop, enabled) -> None:
+    coord = TuyaPeepholeCoordinator(mock_hass_with_loop, None, "dev", "key")
+    coord._camera_state = CameraState.AWAKE
+    coord.stream_on_motion = enabled
+    coord.live_stream = MagicMock()
+    coord._handle_mqtt_message(_motion())
+    assert coord.live_stream.warm_up.called is enabled
+
+
+@pytest.mark.parametrize(
+    ("changed_at", "expected"),
+    [(_WAKE_T - 1, CameraState.AWAKE), (_WAKE_T + 40, CameraState.SLEEPING)],
+)
+def test_late_link_change_is_not_a_sleep(
+    mock_hass_with_loop, changed_at, expected
+) -> None:
+    coord = TuyaPeepholeCoordinator(mock_hass_with_loop, None, "dev", "key")
+    coord._camera_state = CameraState.AWAKE
+    coord._handle_mqtt_message(_motion())
+    coord._handle_mqtt_message(_online(lastOnlineChangeTime=changed_at * 1000 + 388))
+    assert coord.camera_state is expected
+
+
+# --- WebRTC config fetched on wake ---
+
+
+@pytest.fixture
+def real_coordinator(mock_hass_with_loop):
+    hass = mock_hass_with_loop
+    hass.async_create_background_task = (
+        lambda coro, name: asyncio.get_running_loop().create_task(coro)
+    )
+    api = MagicMock()
+    api.async_get_webrtc_config = AsyncMock(return_value={})
+    return TuyaPeepholeCoordinator(hass, api, "dev", "key")
+
+
+@pytest.mark.asyncio
+async def test_config_is_fetched_on_wake_for_one_stream(real_coordinator) -> None:
+    coord = real_coordinator
+    coord.hass.loop = asyncio.get_running_loop()
+    coord._handle_mqtt_message(_motion())
+    coord._handle_mqtt_message(_motion())  # already awake
+    await coord.async_prepare_webrtc_config()
+    coord.api.async_get_webrtc_config.assert_awaited_once_with("dev")
+    assert coord.api.invalidate_cache.call_count == 1  # by the early fetch
+    await coord.async_prepare_webrtc_config()
+    assert coord.api.invalidate_cache.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["failed", "old"])
+async def test_unusable_early_config_is_dropped(
+    real_coordinator, monkeypatch, problem
+) -> None:
+    coord = real_coordinator
+    coord.hass.loop = asyncio.get_running_loop()
+    if problem == "failed":
+        coord.api.async_get_webrtc_config.side_effect = OSError
+    coord._handle_mqtt_message(_motion())
+    await asyncio.wait({coord._config_task})
+    if problem == "old":
+        coord._config_requested -= 61
+    await coord.async_prepare_webrtc_config()
+    assert coord.api.invalidate_cache.call_count == 2

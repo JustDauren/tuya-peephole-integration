@@ -21,12 +21,14 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import TuyaSmartAPI
 from .const import (
     MOTION_CLEAR_TIMEOUT,
+    MOTION_STREAM_DURATION,
     MQTT_PORT,
     MQTT_RECONNECT_MAX_DELAY,
     MQTT_RECONNECT_MIN_DELAY,
     WAKE_COOLDOWN,
     WAKE_RESEND_INTERVAL,
     WAKE_TIMEOUT,
+    WEBRTC_PREFETCH_MAX_AGE,
 )
 from .live_stream import LiveStream
 from .models import CameraState, TuyaMQTTMessage
@@ -108,6 +110,15 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._awake_event = asyncio.Event()
         self._sleep_event = asyncio.Event()
         self._msid: str | None = None
+        # When the camera last sent something only an awake camera sends
+        self._last_awake_at: int | None = None
+
+        # WebRTC config fetched when the camera woke, for the next stream
+        self._config_task: asyncio.Task[bool] | None = None
+        self._config_requested = 0.0  # event loop time
+
+        # Open the stream on motion, before anyone asks for it (option)
+        self.stream_on_motion = False
 
         # MQTT reconnection (paho only auto-reconnects inside loop_forever,
         # which the asyncio socket-callback integration does not use)
@@ -228,10 +239,23 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif message.is_wireless_awake:
             if self._camera_state != CameraState.AWAKE:
                 _LOGGER.info("Camera wake confirmed via MQTT")
+                self._prefetch_webrtc_config()
             self._camera_state = CameraState.AWAKE
             self._awake_event.set()
+            self._last_awake_at = message.sent_at
         elif message.is_link_change:
-            self.mark_camera_asleep("cloud link changed")
+            changed_at = message.link_changed_at
+            if (
+                changed_at is not None
+                and self._last_awake_at is not None
+                and changed_at <= self._last_awake_at
+            ):
+                # Reports the wake itself, delivered late. Taking it for a
+                # sleep would make the next stream wait WAKE_TIMEOUT for an
+                # answer that an awake camera does not send.
+                _LOGGER.debug("Ignoring a link change from before the last wake")
+            else:
+                self.mark_camera_asleep("cloud link changed")
 
         if message.is_motion:
             self._motion_detected = True
@@ -248,6 +272,49 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.loop.call_soon_threadsafe(
                 self.async_set_updated_data, self._build_state_dict()
             )
+
+        if message.is_motion and self.stream_on_motion:
+            self.live_stream.warm_up(MOTION_STREAM_DURATION)
+
+    def _prefetch_webrtc_config(self) -> None:
+        """Start fetching the WebRTC config the next stream will need.
+
+        The camera reports awake ~2 s before it reports motion, so the config
+        is usually there by the time someone wants video.
+        """
+        if self._config_task is not None:
+            self._config_task.cancel()
+        self._config_requested = self.hass.loop.time()
+        self._config_task = self.hass.async_create_background_task(
+            self._async_fetch_webrtc_config(), "tuya_peephole WebRTC config"
+        )
+
+    async def _async_fetch_webrtc_config(self) -> bool:
+        """Fetch new WebRTC config into the API's cache."""
+        self.api.invalidate_cache()
+        try:
+            await self.api.async_get_webrtc_config(self.device_id)
+        except Exception:  # noqa: BLE001 - the stream fetches it again
+            _LOGGER.debug("Could not fetch WebRTC config early", exc_info=True)
+            return False
+        return True
+
+    async def async_prepare_webrtc_config(self) -> None:
+        """Make sure the next stream does not use old WebRTC config.
+
+        Config fetched when the camera woke is good for one stream. Otherwise
+        the cache is cleared, so that the stream fetches its own.
+        """
+        task, self._config_task = self._config_task, None
+        if task is not None:
+            age = self.hass.loop.time() - self._config_requested
+            if age <= WEBRTC_PREFETCH_MAX_AGE:
+                await asyncio.wait({task})
+                if not task.cancelled() and task.result():
+                    return
+            else:
+                task.cancel()
+        self.api.invalidate_cache()
 
     def _schedule_motion_clear(self) -> None:
         """Schedule automatic motion detection clear after timeout.
@@ -517,6 +584,10 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._motion_clear_unsub is not None:
             self._motion_clear_unsub()
             self._motion_clear_unsub = None
+
+        if self._config_task is not None:
+            self._config_task.cancel()
+            self._config_task = None
 
         # Before MQTT, which carries the hang-up message to the camera
         await self.live_stream.async_shutdown()

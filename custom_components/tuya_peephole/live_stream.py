@@ -5,6 +5,9 @@ decoded here and handed out as JPEGs. The first viewer opens a WebRTC session
 and it closes shortly after the last one leaves. The camera is woken for
 every connection, so also when it falls asleep while someone watches, which
 it does about every 2 minutes.
+
+Optionally motion opens the session too (see LiveStream.warm_up), so that a
+viewer who comes soon after finds it running.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from .const import (
     LIVE_SILENCE_TIMEOUT,
     SNAPSHOT_NO_FRAME_TIMEOUT,
     SNAPSHOT_RELAY_SILENCE_TIMEOUT,
+    SNAPSHOT_SKIP_FRAMES,
 )
 from .models import CameraState
 from .snapshot import frame_to_jpeg
@@ -43,6 +47,7 @@ class LiveSession(ServerWebRTCSession):
         """Initialize the session."""
         super().__init__(coordinator, use_relays)
         self._frame: Any = None  # av.VideoFrame
+        self.decoded = 0  # frames so far
         self._wakeup = asyncio.Event()
         self._track_ended = False
         self._reader_task: asyncio.Task[None] | None = None
@@ -63,6 +68,7 @@ class LiveSession(ServerWebRTCSession):
         try:
             while True:
                 self._frame = await track.recv()
+                self.decoded += 1
                 self._wakeup.set()
         except Exception:
             # MediaStreamError when the track ends, or a decode error
@@ -131,6 +137,11 @@ class LiveStream:
         self._jpeg: bytes | None = None
         self._count = 0  # pictures so far, tells viewers about new ones
         self._changed = asyncio.Event()  # replaced on every change
+        self._warm: LiveViewer | None = None  # keeps the stream open on motion
+        self._warm_handle: asyncio.TimerHandle | None = None
+        # Whether the newest picture is past the first frames of a session,
+        # which can be grey or partially drawn
+        self.settled = False
 
     @property
     def active(self) -> bool:
@@ -162,6 +173,37 @@ class LiveStream:
         if started:
             self._coordinator.async_update_listeners()
         return viewer
+
+    def warm_up(self, duration: float) -> None:
+        """Open the stream now and keep it for a while without a viewer.
+
+        Again while it is still kept open: starts the duration over. Unlike a
+        viewer this does not wake a sleeping camera, and ends with the video.
+        """
+        if self._shutdown:
+            return
+        if self._warm_handle is not None:
+            self._warm_handle.cancel()
+        if self._warm is None:
+            # Set before the stream's task first runs
+            self._warm = self.open()
+        self._warm_handle = asyncio.get_running_loop().call_later(
+            duration, self._end_warm_up
+        )
+
+    def _end_warm_up(self) -> None:
+        """Stop keeping the stream open without a viewer."""
+        if self._warm_handle is not None:
+            self._warm_handle.cancel()
+            self._warm_handle = None
+        viewer, self._warm = self._warm, None
+        if viewer is not None:
+            self._release(viewer)
+
+    @property
+    def _only_warm(self) -> bool:
+        """Return True if only warm_up() keeps the stream open."""
+        return self._warm is not None and self._viewers == {self._warm}
 
     def _release(self, viewer: LiveViewer) -> None:
         """Remove a viewer; disconnect soon if it was the last one."""
@@ -195,6 +237,8 @@ class LiveStream:
     def _finish(self) -> None:
         """Reset after the stream ended."""
         self._jpeg = None
+        self.settled = False
+        self._end_warm_up()
         self._notify()
         self._coordinator.async_update_listeners()
 
@@ -222,11 +266,18 @@ class LiveStream:
             # Waits for a running snapshot: the camera serves one stream
             async with self._coordinator.camera_lock:
                 while self._mqtt_connected and failed < LIVE_ATTEMPTS:
+                    if self._only_warm and not self._camera_awake:
+                        _LOGGER.debug("Live view: asleep and nobody watches")
+                        break
                     # Also when it seems awake: its sleep message may be lost
                     if not await self._coordinator.async_wake_camera(force=True):
                         _LOGGER.debug("Live view: wake not confirmed, trying anyway")
                     session = LiveSession(self._coordinator, use_relays)
                     if await self._async_run_session(session, first=failed == 0):
+                        if self._only_warm:
+                            # Reconnecting would wake the camera for nobody
+                            _LOGGER.debug("Live view: ended, nobody watches")
+                            break
                         failed = 0
                         continue
                     failed += 1
@@ -253,7 +304,7 @@ class LiveStream:
             session: The session to run.
             first: Whether this is the first try since there was video.
         """
-        self._coordinator.api.invalidate_cache()  # auth tokens expire
+        await self._coordinator.async_prepare_webrtc_config()
         silence = (
             SNAPSHOT_RELAY_SILENCE_TIMEOUT
             if session.use_relays
@@ -266,6 +317,7 @@ class LiveStream:
         )
         loop = asyncio.get_running_loop()
         delivered = False
+        self.settled = False
         try:
             if not await session.async_start():
                 return False
@@ -276,6 +328,7 @@ class LiveStream:
                 was_awake = was_awake or self._camera_awake
                 frame = await session.async_next_frame(timeout=1)
                 if frame is not None:
+                    settled = session.decoded > SNAPSHOT_SKIP_FRAMES
                     # Frames arriving meanwhile replace each other, so a slow
                     # host skips some instead of falling behind
                     self._jpeg = (
@@ -283,6 +336,7 @@ class LiveStream:
                             frame_to_jpeg, frame
                         )
                     )
+                    self.settled = settled
                     self._count += 1
                     self._notify()
                     delivered = True

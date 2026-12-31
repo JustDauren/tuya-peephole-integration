@@ -43,6 +43,12 @@ Copy `custom_components/tuya_peephole/` to your HA `config/custom_components/` d
    - **Local Key** — device local key (from Tuya API)
    - **Region** — your Tuya region (EU, US, CN, IN, etc.)
 
+### Options
+
+**Settings** > **Devices & Services** > **Tuya Peephole Camera** > **Configure**:
+
+- **Open the video stream on motion** (off by default) — when the camera detects motion it is already awake, so the integration connects right away and keeps the stream open for up to a minute. Live view and snapshots taken in that time start sooner. Uses more battery on every motion event.
+
 ## Entities
 
 | Entity | Type | Description |
@@ -57,7 +63,7 @@ Upgrading from an earlier version removes the entities this version no longer pr
 
 ### Live video
 
-The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more; until then the view says "Waking camera...". Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves.
+The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more; until then the view says "Waking camera...". Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves. To start sooner after motion, see [Options](#options).
 
 - **Every 2 minutes** the camera goes to sleep by itself, even while you watch. It is woken again for as long as the view is open; the picture stands still for about 10 to 20 seconds meanwhile.
 - **Battery:** the camera stays in use for as long as the view is open. A card with `camera_view: live` wakes it whenever its dashboard is open, so avoid that on a wall tablet. The default card only wakes it when you click it.

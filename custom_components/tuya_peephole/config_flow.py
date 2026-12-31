@@ -11,7 +11,8 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, ConfigFlow
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
@@ -22,6 +23,7 @@ from .const import (
     CONF_LOCAL_KEY,
     CONF_PASSWORD,
     CONF_REGION,
+    CONF_STREAM_ON_MOTION,
     DOMAIN,
     REGION_NAMES,
     REGIONS,
@@ -47,6 +49,12 @@ class TuyaPeepholeConfigFlow(ConfigFlow, domain=DOMAIN):
     _api: TuyaSmartAPI | None = None
     _devices: list[dict[str, Any]] = []
     _credentials: dict[str, Any] = {}
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow."""
+        return TuyaPeepholeOptionsFlow(config_entry)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -253,4 +261,32 @@ class TuyaPeepholeConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=reauth_schema,
             errors=errors,
+        )
+
+
+class TuyaPeepholeOptionsFlow(OptionsFlow):
+    """Handle the integration's options."""
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        """Initialize the flow."""
+        self._entry = entry
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Show and save the options."""
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_STREAM_ON_MOTION,
+                        default=self._entry.options.get(
+                            CONF_STREAM_ON_MOTION, False
+                        ),
+                    ): bool,
+                }
+            ),
         )

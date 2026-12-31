@@ -25,6 +25,7 @@ from .const import (
     CONF_LOCAL_KEY,
     CONF_PASSWORD,
     CONF_REGION,
+    CONF_STREAM_ON_MOTION,
     DOMAIN,
     REGIONS,
     TOKEN_REFRESH_HOURS,
@@ -97,6 +98,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, api, entry.data[CONF_DEVICE_ID], entry.data[CONF_LOCAL_KEY]
     )
 
+    coordinator.stream_on_motion = entry.options.get(CONF_STREAM_ON_MOTION, False)
+
     # Connect MQTT explicitly (don't rely on _async_setup being called by DUC)
     try:
         await coordinator.async_connect_mqtt()
@@ -132,12 +135,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, _async_refresh_token, TOKEN_REFRESH_INTERVAL
     )
     entry.async_on_unload(unsub)
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     _LOGGER.info(
         "Tuya Peephole integration set up for device %s",
         entry.data[CONF_DEVICE_ID],
     )
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Apply changed options without reconnecting."""
+    coordinator: TuyaPeepholeCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator.stream_on_motion = entry.options.get(CONF_STREAM_ON_MOTION, False)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

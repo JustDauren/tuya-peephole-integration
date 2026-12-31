@@ -53,7 +53,9 @@ _LOGGER = logging.getLogger(__name__)
 # depayloader rebuilds a valid HEVC Annex-B stream from that, except that it
 # rejects NAL units whose low five header bits are 0, 30 or 31 (unspecified
 # in H.264) -- which includes the HEVC VPS (header 40 01). Its H.264 decoder
-# then cannot decode HEVC. The two patches below cover both gaps.
+# then cannot decode HEVC. aiortc 1.18+ also drops every frame until it sees an
+# H.264 keyframe, which HEVC never looks like. The three patches below cover
+# these gaps.
 _UNSPECIFIED_NAL_TYPES = frozenset({0, 30, 31})
 _ANNEXB_START_CODES = (b"\x00\x00\x00\x01", b"\x00\x00\x01")
 _START_CODE = b"\x00\x00\x00\x01"
@@ -61,6 +63,9 @@ _START_CODE = b"\x00\x00\x00\x01"
 # HEVC VPS NAL header (type 32, layer 0, temporal id 1). Never valid H.264:
 # 0x40 is NAL type 0 there.
 _HEVC_VPS_MARKER = _START_CODE + b"\x40\x01"
+# HEVC keyframe NAL header (IDR_W_RADL, layer 0, temporal id 1). As H.264 it
+# would be an SEI with nal_ref_idc 1, which the standard forbids.
+_HEVC_IDR_MARKER = _START_CODE + b"\x26\x01"
 _HEVC_TYPE_VPS, _HEVC_TYPE_SPS, _HEVC_TYPE_PPS = 32, 33, 34
 _HEVC_TYPE_AUD, _HEVC_TYPE_PREFIX_SEI = 35, 39
 _HEVC_AU_START_TYPES = frozenset(
@@ -222,6 +227,39 @@ def patch_aiortc_h264_decoder(h264_module: Any = None) -> bool:
     return True
 
 
+def patch_aiortc_h264_keyframe_check(codecs_module: Any = None) -> bool:
+    """Let aiortc 1.18+ recognize the camera's HEVC keyframes.
+
+    Its receiver drops all frames until h264_is_keyframe() accepts one, at the
+    start and again after each lost picture. That looks for NAL type 5, but
+    the first byte of the camera's HEVC NAL units is always even, so no video
+    ever reached the decoder. Returns True if the patch is in place, False if
+    this aiortc has no such check and needs none.
+    """
+    if codecs_module is None:
+        try:
+            from aiortc import codecs as codecs_module
+        except ImportError:
+            return False
+
+    original = getattr(codecs_module, "h264_is_keyframe", None)
+    if original is None:
+        return False
+    if getattr(original, "_tuya_patched", False):
+        return True
+
+    def h264_is_keyframe(data: bytes) -> bool:
+        return (
+            _HEVC_VPS_MARKER in data
+            or _HEVC_IDR_MARKER in data
+            or original(data)
+        )
+
+    h264_is_keyframe._tuya_patched = True  # type: ignore[attr-defined]
+    codecs_module.h264_is_keyframe = h264_is_keyframe
+    return True
+
+
 # A packet the camera never resends stalls aiortc's video jitter buffer: it
 # only releases frames from a gap-free run of packets and gives up on a gap
 # only once 512 packets have piled up behind it. The camera sends ~50
@@ -241,12 +279,15 @@ def make_hole_skipping_jitter_buffer(
     often sends many seconds of pictures under one timestamp, so the video
     would stand still and then lose them all.
 
-    It also skips a gap after a short wait.
+    It also skips a gap after a short wait. aiortc 1.17+ does so too, but
+    measures the wait in RTP timestamps, which may stand still (see above).
 
     When packets keep arriving behind a missing one for longer than
     JITTER_HOLE_TIMEOUT, the frame with the gap is dropped (it cannot be
     decoded anyway), a PLI is requested so the camera sends a fresh
-    keyframe, and frames flow again. Returns None without aiortc.
+    keyframe, and frames flow again. add() returns what the installed aiortc's
+    does: a list of frames since 1.17, before that one frame or None. Returns
+    None without aiortc.
     """
     if jitterbuffer_module is None:
         try:
@@ -309,10 +350,9 @@ def make_hole_skipping_jitter_buffer(
                 self._tuya_newest = seq
 
             pli_flag, frame = super().add(packet, *args, **kwargs)
-            if isinstance(frame, list):
-                # aiortc 1.17+ returns a list of frames and skips gaps itself
-                return pli_flag, frame
-            if frame is not None or self._origin is None:
+            returns_list = isinstance(frame, list)  # aiortc 1.17+
+            released = bool(frame) if returns_list else frame is not None
+            if released or self._origin is None:
                 self._tuya_hole_since = None
                 return pli_flag, frame
 
@@ -340,6 +380,10 @@ def make_hole_skipping_jitter_buffer(
             )
             self._tuya_hole_since = None
             self._tuya_skip_gap(run, newest)
+            if returns_list:
+                if self._origin is None:
+                    return True, []
+                return True, self._remove_frames(keep=self._keep)
             if self._origin is None:
                 return True, None
             return True, self._remove_frame(seq)
@@ -363,6 +407,7 @@ def install_hole_skipping_jitter_buffer(receiver: Any) -> bool:
 if AIORTC_AVAILABLE:
     patch_aiortc_h264_depayloader()
     patch_aiortc_h264_decoder()
+    patch_aiortc_h264_keyframe_check()
 
 # What aiortc's parser accepts (aiortc.rtcicetransport STUN/TURN_REGEX):
 # no IPv6 brackets, optional port, optional ?transport=.
