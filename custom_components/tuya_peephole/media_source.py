@@ -18,7 +18,12 @@ from homeassistant.components.media_source import (
 )
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN, RECORDING_STORAGE_SUBDIR
+from .const import (
+    DOMAIN,
+    RECORDING_STORAGE_SUBDIR,
+    recordings_location,
+    recordings_root,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,18 +54,21 @@ class TuyaPeepholeMediaSource(MediaSource):
             PlayMedia with local media URL and video/mp4 mime type.
         """
         # Validate the file exists
-        full_path = Path(
-            self.hass.config.path(
-                "media", RECORDING_STORAGE_SUBDIR, item.identifier
-            )
-        )
-        if not await self.hass.async_add_executor_job(full_path.is_file):
+        media_dir_id, root = recordings_location(self.hass)
+        full_path = root / item.identifier
+        if media_dir_id is None or not await self.hass.async_add_executor_job(
+            full_path.is_file
+        ):
             raise BrowseError(
                 f"Recording not found: {item.identifier}"
             )
 
         return PlayMedia(
-            url=f"/media/{RECORDING_STORAGE_SUBDIR}/{item.identifier}",
+            # Served by HA's local media view: /media/<media dir id>/<path>
+            url=(
+                f"/media/{media_dir_id}/{RECORDING_STORAGE_SUBDIR}"
+                f"/{item.identifier}"
+            ),
             mime_type="video/mp4",
         )
 
@@ -80,9 +88,7 @@ class TuyaPeepholeMediaSource(MediaSource):
         Returns:
             BrowseMediaSource with children at the appropriate level.
         """
-        base_path = Path(
-            self.hass.config.path("media", RECORDING_STORAGE_SUBDIR)
-        )
+        base_path = recordings_root(self.hass)
 
         if not item.identifier:
             # Root level: list all device_id directories

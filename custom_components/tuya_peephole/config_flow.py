@@ -17,6 +17,7 @@ from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import TuyaSmartAPI
 from .const import (
+    CONF_CONTINUOUS_RECORDING,
     CONF_DEVICE_ID,
     CONF_EMAIL,
     CONF_LOCAL_KEY,
@@ -279,6 +280,9 @@ class TuyaPeepholeOptionsFlow(OptionsFlowWithConfigEntry):
                 vol.Schema(
                     {
                         vol.Required("recording_enabled", default=True): bool,
+                        vol.Required(
+                            CONF_CONTINUOUS_RECORDING, default=False
+                        ): bool,
                         vol.Required(
                             "retention_days", default=7
                         ): vol.All(int, vol.Range(min=1, max=30)),

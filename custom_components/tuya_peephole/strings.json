@@ -56,13 +56,36 @@
       "init": {
         "title": "Recording Settings",
         "data": {
-          "recording_enabled": "Enable recording",
+          "recording_enabled": "Record on motion",
+          "continuous_recording": "Record continuously while charging",
           "retention_days": "Retention (days)",
           "recording_duration": "Recording duration (seconds)"
         },
         "data_description": {
           "retention_days": "Recordings older than this will be automatically deleted (1-30 days)",
-          "recording_duration": "Duration of each motion-triggered recording (10-300 seconds)"
+          "recording_duration": "Duration of each motion-triggered recording (10-300 seconds)",
+          "recording_enabled": "Record a clip when the camera reports motion. Turning this off also stops continuous recording; the Record Clip button and the record action still work",
+          "continuous_recording": "Keep recording in one-hour files while the camera is on its charger. Uses a lot of disk space; off by default"
+        }
+      }
+    }
+  },
+  "services": {
+    "record": {
+      "name": "Record clip",
+      "description": "Wakes the camera and records one clip. Returns at once: the tuya_peephole_recording_saved event carries the file when it is ready, tuya_peephole_recording_failed the reason when it is not.",
+      "fields": {
+        "duration": {
+          "name": "Duration",
+          "description": "Clip length in seconds. Defaults to the recording duration from the options."
+        },
+        "filename": {
+          "name": "File name",
+          "description": "Full path of the MP4 file to write, in a folder Home Assistant may write to. Defaults to a dated file in the recordings folder. Files written elsewhere are not removed by the retention cleanup."
+        },
+        "entry_id": {
+          "name": "Camera",
+          "description": "Config entry of the camera. Needed only when several cameras are set up."
         }
       }
     }

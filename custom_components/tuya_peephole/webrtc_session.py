@@ -224,6 +224,38 @@ def patch_aiortc_h264_decoder(h264_module: Any = None) -> bool:
     return True
 
 
+def patch_aiortc_keyframe_check(receiver_module: Any = None) -> bool:
+    """Let aiortc recognise the camera's HEVC keyframes.
+
+    aiortc 1.18+ passes a video receiver's frames on only from a keyframe
+    onwards, and after every lost packet waits for the next one. Its H.264
+    test looks for an IDR NAL unit (type 5), which no HEVC NAL unit reads
+    as, so a camera that sends HEVC as H.264 would never show a picture.
+    A frame that holds an HEVC VPS starts a keyframe; real H.264 never
+    contains one. Returns True once the patch is in place, False when
+    this aiortc has no such test (older versions pass every frame on).
+    """
+    if receiver_module is None:
+        try:
+            from aiortc import rtcrtpreceiver as receiver_module
+        except ImportError:
+            return False
+    original = getattr(receiver_module, "is_keyframe", None)
+    if original is None:
+        return False
+    if getattr(original, "_tuya_patched", False):
+        return True
+
+    def is_keyframe(codec: Any, data: bytes) -> bool:
+        if getattr(codec, "name", None) == "H264" and _HEVC_VPS_MARKER in data:
+            return True
+        return bool(original(codec, data))
+
+    is_keyframe._tuya_patched = True  # type: ignore[attr-defined]
+    receiver_module.is_keyframe = is_keyframe
+    return True
+
+
 # A packet the camera never resends stalls aiortc's video jitter buffer: it
 # only releases frames from a gap-free run of packets and gives up on a gap
 # only once 512 packets have piled up behind it. The camera sends ~50
@@ -312,10 +344,12 @@ def make_hole_skipping_jitter_buffer(
     return HoleSkippingJitterBuffer
 
 
-def install_hole_skipping_jitter_buffer(receiver: Any) -> bool:
+def install_hole_skipping_jitter_buffer(
+    receiver: Any, jitterbuffer_module: Any = None
+) -> bool:
     """Swap a fresh video RTCRtpReceiver's jitter buffer for one that skips
     lost packets quickly. Must run before any packet is received."""
-    buffer_cls = make_hole_skipping_jitter_buffer()
+    buffer_cls = make_hole_skipping_jitter_buffer(jitterbuffer_module)
     attr = "_RTCRtpReceiver__jitter_buffer"
     current = getattr(receiver, attr, None)
     if buffer_cls is None or current is None or not current._is_video:
@@ -367,6 +401,7 @@ def install_encoded_frame_tap(
 if AIORTC_AVAILABLE:
     patch_aiortc_h264_depayloader()
     patch_aiortc_h264_decoder()
+    patch_aiortc_keyframe_check()
 
 # What aiortc's parser accepts (aiortc.rtcicetransport STUN/TURN_REGEX):
 # no IPv6 brackets, optional port, optional ?transport=.
@@ -448,6 +483,7 @@ class ServerWebRTCSession:
         self._answer_sdp: str | None = None
         self._started = False
         self._stopped = False
+        self._stop_task: asyncio.Future[None] | None = None
 
         # MQTT signaling state
         self._subscribe_topic: str | None = None
@@ -472,8 +508,12 @@ class ServerWebRTCSession:
 
     # --- Session lifecycle ---
 
-    async def async_start(self) -> bool:
+    async def async_start(self, answer_timeout: float | None = None) -> bool:
         """Create PeerConnection, negotiate SDP with the camera, start media.
+
+        Args:
+            answer_timeout: Seconds to wait for the camera's SDP answer
+                (WEBRTC_SESSION_TIMEOUT if not given).
 
         Returns True if the session started successfully, False on any error.
         """
@@ -483,6 +523,9 @@ class ServerWebRTCSession:
                 self._label,
             )
             return False
+
+        if answer_timeout is None:
+            answer_timeout = WEBRTC_SESSION_TIMEOUT
 
         global _payload_log_remaining
         _payload_log_remaining = _PAYLOAD_LOG_LIMIT
@@ -618,13 +661,13 @@ class ServerWebRTCSession:
             try:
                 await asyncio.wait_for(
                     self._answer_event.wait(),
-                    timeout=WEBRTC_SESSION_TIMEOUT,
+                    timeout=answer_timeout,
                 )
             except TimeoutError:
                 _LOGGER.warning(
                     "%s SDP answer timed out after %ds",
                     self._label,
-                    WEBRTC_SESSION_TIMEOUT,
+                    answer_timeout,
                 )
                 return False
 
@@ -686,11 +729,22 @@ class ServerWebRTCSession:
             )
 
     async def async_stop(self) -> None:
-        """Stop the session and clean up resources."""
-        if self._stopped:
-            return
-        self._stopped = True
+        """Stop the session and clean up resources.
 
+        Safe to call more than once. Every caller returns only when the
+        session is closed, so nobody uses what it produced (a
+        recording) while that is still being finalized.
+        """
+        if self._stop_task is None:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._stop_task = asyncio.ensure_future(self._async_stop())
+        # shield: a cancelled caller must not leave the session half closed
+        await asyncio.shield(self._stop_task)
+
+    async def _async_stop(self) -> None:
+        """Close media, tell the camera, and close the connection."""
         try:
             await self._async_close_media()
         except Exception:

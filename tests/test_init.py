@@ -109,6 +109,14 @@ class TestAsyncSetupEntry:
         mock_api.async_login.assert_awaited_once()
         mock_coord.async_config_entry_first_refresh.assert_awaited_once()
 
+        # Home Assistant does not unload entries when it stops, so a
+        # running clip is finalized by a stop listener
+        event, on_stop = mock_hass.bus.async_listen_once.call_args.args
+        assert event == "homeassistant_stop"
+        mock_rm.async_teardown.assert_not_awaited()
+        await on_stop(None)
+        mock_rm.async_teardown.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_setup_entry_registers_token_refresh(
         self, mock_hass: MagicMock, mock_config_entry: object
@@ -352,6 +360,7 @@ class TestChargingListener:
             side_effect=lambda coro: coro.close()
         )
 
+        mock_rm.continuous_enabled = True  # the user opted in
         start = mock_rm.async_start_continuous
         stop = mock_rm.async_stop_continuous
 

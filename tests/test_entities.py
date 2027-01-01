@@ -318,7 +318,7 @@ class TestEntitySetupEntry:
     async def test_button_setup_entry(
         self, mock_hass_with_loop, mock_coordinator, mock_config_entry
     ) -> None:
-        """button.async_setup_entry creates TuyaWakeButton and TuyaSnapshotButton."""
+        """button.async_setup_entry creates the wake, snapshot and record buttons."""
         from custom_components.tuya_peephole.button import async_setup_entry
         from custom_components.tuya_peephole.const import DOMAIN
 
@@ -335,10 +335,13 @@ class TestEntitySetupEntry:
 
         mock_add_entities.assert_called_once()
         entities = mock_add_entities.call_args[0][0]
-        assert len(entities) == 2
         names = {type(e).__name__ for e in entities}
-        assert "TuyaWakeButton" in names
-        assert "TuyaSnapshotButton" in names
+        assert names == {
+            "TuyaWakeButton",
+            "TuyaSnapshotButton",
+            "TuyaRecordButton",
+        }
+        assert len(entities) == 3
 
 
 class TestTuyaDoorbellEvent:

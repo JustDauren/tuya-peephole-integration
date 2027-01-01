@@ -1,0 +1,17 @@
+record:
+  fields:
+    duration:
+      example: 60
+      selector:
+        number:
+          min: 5
+          max: 600
+          unit_of_measurement: s
+    filename:
+      example: /media/peephole/front_door.mp4
+      selector:
+        text:
+    entry_id:
+      selector:
+        config_entry:
+          integration: tuya_peephole

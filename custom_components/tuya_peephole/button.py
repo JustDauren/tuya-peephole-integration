@@ -38,6 +38,7 @@ async def async_setup_entry(
     async_add_entities([
         TuyaWakeButton(coordinator),
         TuyaSnapshotButton(coordinator),
+        TuyaRecordButton(coordinator, entry.entry_id),
     ])
 
 
@@ -110,3 +111,48 @@ class TuyaSnapshotButton(TuyaPeepholeEntity, ButtonEntity):
                 "(see the log for details)"
             )
         _LOGGER.info("Snapshot captured (%d bytes)", len(image))
+
+
+class TuyaRecordButton(TuyaPeepholeEntity, ButtonEntity):
+    """Record-a-clip button entity.
+
+    Wakes the camera and records one clip of the configured length. Meant
+    for automations that know someone is coming before the camera's own
+    motion sensor does (an entrance sensor, a doorbell button).
+    """
+
+    _attr_icon = "mdi:record-rec"
+
+    def __init__(
+        self, coordinator: TuyaPeepholeCoordinator, entry_id: str
+    ) -> None:
+        """Initialize the record button.
+
+        Args:
+            coordinator: The Tuya Peephole coordinator instance.
+            entry_id: Config entry ID, used to find the recording manager.
+        """
+        super().__init__(coordinator, "record_clip", "Record Clip")
+        self._entry_id = entry_id
+
+    async def async_press(self) -> None:
+        """Handle button press -- record one clip.
+
+        A press while a clip is being recorded does nothing: that clip
+        already covers the moment.
+
+        Raises:
+            HomeAssistantError: If the recording could not be started, so
+                the failure shows in the UI instead of only in the log.
+        """
+        recorder = self.hass.data.get(DOMAIN, {}).get(
+            f"{self._entry_id}_recorder"
+        )
+        if recorder is None:
+            raise HomeAssistantError("Recording is not available")
+        if recorder.is_recording:
+            return
+        if not await recorder.async_start_recording():
+            raise HomeAssistantError(
+                "Recording did not start (see the log for details)"
+            )

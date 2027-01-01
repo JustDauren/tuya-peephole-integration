@@ -8,16 +8,25 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 
 from .api import TuyaSmartAPI
 from .const import (
+    CONF_CONTINUOUS_RECORDING,
     CONF_DEVICE_ID,
     CONF_EMAIL,
     CONF_LOCAL_KEY,
@@ -27,15 +36,35 @@ from .const import (
     RECORDING_DURATION,
     REGIONS,
     RETENTION_DAYS,
+    SERVICE_RECORD,
     TOKEN_REFRESH_HOURS,
 )
 from .recorder import RecordingManager
 from .coordinator import TuyaPeepholeCoordinator
 from .exceptions import TuyaApiError, TuyaAuthError
 
+if TYPE_CHECKING:
+    from homeassistant.core import ServiceCall
+
 _LOGGER = logging.getLogger(__name__)
 
 TOKEN_REFRESH_INTERVAL = timedelta(hours=TOKEN_REFRESH_HOURS)
+
+ATTR_DURATION = "duration"
+ATTR_FILENAME = "filename"
+ATTR_ENTRY_ID = "entry_id"
+
+SERVICE_RECORD_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_DURATION): vol.All(
+            vol.Coerce(int), vol.Range(min=5, max=600)
+        ),
+        vol.Optional(ATTR_FILENAME): vol.All(str, vol.Length(min=1)),
+        vol.Optional(ATTR_ENTRY_ID): str,
+    }
+)
+
+_RECORDER_SUFFIX = "_recorder"
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
@@ -45,6 +74,67 @@ PLATFORMS = [
     Platform.IMAGE,
     Platform.SENSOR,
 ]
+
+
+def _recorders(hass: HomeAssistant) -> dict[str, RecordingManager]:
+    """Return the recording managers of the loaded entries, by entry ID."""
+    return {
+        key.removesuffix(_RECORDER_SUFFIX): value
+        for key, value in hass.data.get(DOMAIN, {}).items()
+        if key.endswith(_RECORDER_SUFFIX)
+    }
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """Register the record service (once for all entries)."""
+    if hass.services.has_service(DOMAIN, SERVICE_RECORD):
+        return
+
+    async def _async_handle_record(call: ServiceCall) -> None:
+        """Start a clip and return; events tell how it ended."""
+        recorders = _recorders(hass)
+        entry_id = call.data.get(ATTR_ENTRY_ID)
+        filename = call.data.get(ATTR_FILENAME)
+        if entry_id is None:
+            targets = list(recorders.values())
+        elif entry_id in recorders:
+            targets = [recorders[entry_id]]
+        else:
+            raise HomeAssistantError(
+                f"No loaded Tuya Peephole entry with ID {entry_id}"
+            )
+        if not targets:
+            raise HomeAssistantError("No Tuya Peephole camera is loaded")
+        if filename is not None:
+            if len(targets) > 1:
+                raise HomeAssistantError(
+                    "entry_id is required with filename when several "
+                    "cameras are set up"
+                )
+            path = Path(filename)
+            if not path.is_absolute() or path.suffix.lower() != ".mp4":
+                raise HomeAssistantError(
+                    "filename must be a full path ending in .mp4"
+                )
+            if not hass.config.is_allowed_path(filename):
+                raise HomeAssistantError(
+                    f"Cannot write to {filename}: its folder is not in "
+                    "allowlist_external_dirs"
+                )
+        for recorder in targets:
+            hass.async_create_task(
+                recorder.async_start_recording(
+                    duration=call.data.get(ATTR_DURATION),
+                    filename=filename,
+                )
+            )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_RECORD,
+        _async_handle_record,
+        schema=SERVICE_RECORD_SCHEMA,
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -124,10 +214,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             retention_days=options.get("retention_days", RETENTION_DAYS),
             duration=options.get("recording_duration", RECORDING_DURATION),
             enabled=options.get("recording_enabled", True),
+            continuous=options.get(CONF_CONTINUOUS_RECORDING, False),
         )
 
     # Store recording manager alongside coordinator
     hass.data[DOMAIN][f"{entry.entry_id}_recorder"] = recording_manager
+    _async_register_services(hass)
+
+    # Home Assistant does not unload entries when it stops: finalize a
+    # running clip here, or its file would be left unplayable.
+    async def _async_on_stop(_event: Any) -> None:
+        await recording_manager.async_teardown()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_on_stop)
+    )
 
     # Listen for options changes
     async def _async_options_updated(
@@ -146,29 +247,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "recording_duration", RECORDING_DURATION
                 ),
                 enabled=entry_ref.options.get("recording_enabled", True),
+                continuous=entry_ref.options.get(
+                    CONF_CONTINUOUS_RECORDING, False
+                ),
             )
+        # The continuous option may have just been switched
+        _on_coordinator_update()
 
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
-    # Monitor charging state for continuous recording. Coordinator listeners
-    # must be plain callbacks (HA never awaits them), and stopping continuous
-    # mode also stops the active recording, so act only when charging flips.
-    was_charging = False
+    # Continuous recording is opt-in: it runs only while the option is on
+    # and the camera is on its charger. Coordinator listeners must be plain
+    # callbacks (HA never awaits them), and stopping continuous mode also
+    # stops the active recording, so act only when the wanted state flips.
+    continuous_wanted = False
 
     @callback
     def _on_coordinator_update() -> None:
-        """Start/stop continuous recording when the charging state changes."""
-        nonlocal was_charging
-        charging = bool(coordinator.is_charging)
-        if charging == was_charging:
-            return
+        """Start/stop continuous recording when charging or the option changes."""
+        nonlocal continuous_wanted
         rec_mgr: RecordingManager | None = hass.data.get(DOMAIN, {}).get(
             f"{entry.entry_id}_recorder"
         )
         if rec_mgr is None:
             return
-        was_charging = charging
-        if charging:
+        wanted = bool(coordinator.is_charging) and bool(
+            rec_mgr.continuous_enabled
+        )
+        if wanted == continuous_wanted:
+            return
+        continuous_wanted = wanted
+        if wanted:
             hass.async_create_task(rec_mgr.async_start_continuous())
         else:
             hass.async_create_task(rec_mgr.async_stop_continuous())
@@ -201,6 +310,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         if recording_manager is not None:
             await recording_manager.async_teardown()
+        if not _recorders(hass):
+            hass.services.async_remove(DOMAIN, SERVICE_RECORD)
 
         coordinator: TuyaPeepholeCoordinator = hass.data[DOMAIN].pop(
             entry.entry_id

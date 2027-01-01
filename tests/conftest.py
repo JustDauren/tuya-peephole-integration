@@ -68,6 +68,7 @@ class _MockPlatform:
 
 _ha_const.Platform = _MockPlatform  # type: ignore[attr-defined]
 _ha_const.PERCENTAGE = "%"  # type: ignore[attr-defined]
+_ha_const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"  # type: ignore[attr-defined]
 _ha_const.SIGNAL_STRENGTH_DECIBELS_MILLIWATT = "dBm"  # type: ignore[attr-defined]
 
 # homeassistant.helpers.update_coordinator

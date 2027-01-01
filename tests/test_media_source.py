@@ -26,6 +26,8 @@ def mock_hass_media(tmp_path):
     hass = MagicMock()
     media_dir = tmp_path / "media" / "tuya_peephole"
     media_dir.mkdir(parents=True)
+    # Home Assistant's default outside containers: <config>/media
+    hass.config.media_dirs = {"local": str(tmp_path / "media")}
     hass.config.path = MagicMock(
         side_effect=lambda *args: str(tmp_path / Path(*args))
     )
@@ -250,14 +252,15 @@ class TestMediaSourceResolve:
 
         result = await source.async_resolve_media(item)
 
-        assert result.url == "/media/tuya_peephole/abc123/2026-04-05/abc123_20260405_120000.mp4"
+        # HA's local media view serves /media/<media dir id>/<path>
+        assert result.url == "/media/local/tuya_peephole/abc123/2026-04-05/abc123_20260405_120000.mp4"
         assert result.mime_type == "video/mp4"
 
     @pytest.mark.asyncio
     async def test_resolve_media_path_construction(
         self, mock_hass_media
     ) -> None:
-        """Resolve constructs path via hass.config.path with correct arguments."""
+        """Recordings are looked up under the media dir and served from it."""
         from custom_components.tuya_peephole.media_source import (
             async_get_media_source,
         )
@@ -275,10 +278,102 @@ class TestMediaSourceResolve:
 
         result = await source.async_resolve_media(item)
 
-        # Verify config.path was called with expected arguments
-        hass.config.path.assert_called_with(
-            "media", "tuya_peephole", "device1/2026-04-01/device1_20260401_100000.mp4"
+        assert result.url == (
+            "/media/local/tuya_peephole/"
+            "device1/2026-04-01/device1_20260401_100000.mp4"
         )
+        assert result.mime_type == "video/mp4"
+
+    @pytest.mark.asyncio
+    async def test_resolve_media_uses_local_media_dir(self, tmp_path) -> None:
+        """Recordings live under HA's local media directory when it has one."""
+        from homeassistant.components.media_player import BrowseError
+
+        from custom_components.tuya_peephole.media_source import (
+            async_get_media_source,
+        )
+
+        hass = MagicMock()
+        hass.config.media_dirs = {"local": str(tmp_path / "hamedia")}
+        hass.config.path = MagicMock(
+            side_effect=lambda *args: str(tmp_path / Path(*args))
+        )
+        hass.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args: fn(*args) if args else fn()
+        )
+        identifier = "dev1/2026-04-01/dev1_20260401_100000.mp4"
+        # A file in the old place (<config>/media) must not be found
+        old = tmp_path / "media" / "tuya_peephole" / identifier
+        old.parent.mkdir(parents=True)
+        old.write_text("old")
+
+        source = await async_get_media_source(hass)
+        item = MagicMock()
+        item.identifier = identifier
+        with pytest.raises(BrowseError):
+            await source.async_resolve_media(item)
+
+        new = tmp_path / "hamedia" / "tuya_peephole" / identifier
+        new.parent.mkdir(parents=True)
+        new.write_text("video")
+        result = await source.async_resolve_media(item)
+        assert result.url == f"/media/local/tuya_peephole/{identifier}"
+
+    @pytest.mark.asyncio
+    async def test_resolve_media_without_a_local_media_dir(self, tmp_path) -> None:
+        """With custom media dirs the first one holds the recordings."""
+        from custom_components.tuya_peephole.const import recordings_location
+        from custom_components.tuya_peephole.media_source import (
+            async_get_media_source,
+        )
+
+        hass = MagicMock()
+        hass.config.media_dirs = {"nas": str(tmp_path / "nas")}
+        hass.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args: fn(*args) if args else fn()
+        )
+        identifier = "dev1/2026-04-01/dev1_20260401_100000.mp4"
+        clip = tmp_path / "nas" / "tuya_peephole" / identifier
+        clip.parent.mkdir(parents=True)
+        clip.write_text("video")
+
+        assert recordings_location(hass) == (
+            "nas",
+            tmp_path / "nas" / "tuya_peephole",
+        )
+        source = await async_get_media_source(hass)
+        item = MagicMock()
+        item.identifier = identifier
+        result = await source.async_resolve_media(item)
+        assert result.url == f"/media/nas/tuya_peephole/{identifier}"
+
+    @pytest.mark.asyncio
+    async def test_resolve_media_without_any_media_dir(self, tmp_path) -> None:
+        """No media directory: the clip is on disk but cannot be served."""
+        from homeassistant.components.media_player import BrowseError
+
+        from custom_components.tuya_peephole.media_source import (
+            async_get_media_source,
+        )
+
+        hass = MagicMock()
+        hass.config.media_dirs = {}
+        hass.config.path = MagicMock(
+            side_effect=lambda *args: str(tmp_path / Path(*args))
+        )
+        hass.async_add_executor_job = AsyncMock(
+            side_effect=lambda fn, *args: fn(*args) if args else fn()
+        )
+        identifier = "dev1/2026-04-01/dev1_20260401_100000.mp4"
+        clip = tmp_path / "media" / "tuya_peephole" / identifier
+        clip.parent.mkdir(parents=True)
+        clip.write_text("video")
+
+        source = await async_get_media_source(hass)
+        item = MagicMock()
+        item.identifier = identifier
+        with pytest.raises(BrowseError):
+            await source.async_resolve_media(item)
 
 
 # ---------------------------------------------------------------------------

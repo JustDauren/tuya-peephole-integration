@@ -198,6 +198,9 @@ class TestRecordingManager:
             ) as MockSession:
                 mock_session_instance = MagicMock()
                 mock_session_instance.async_start = AsyncMock(return_value=True)
+                mock_session_instance.async_wait_clean_start = AsyncMock(
+                    return_value=True
+                )
                 mock_session_instance._output_path = str(tmp_path / "test.mp4.tmp")
                 MockSession.return_value = mock_session_instance
 
@@ -258,7 +261,7 @@ class TestRecordingManager:
     async def test_start_recording_camera_wakes(
         self, mock_recording_coordinator, tmp_path
     ) -> None:
-        """[REC-01] Camera is woken up before recording if sleeping."""
+        """[REC-01] A sleeping camera is woken when a recording starts."""
         from custom_components.tuya_peephole.models import CameraState
         from custom_components.tuya_peephole.recorder import RecordingManager
 
@@ -266,6 +269,9 @@ class TestRecordingManager:
         coord.camera_state = CameraState.SLEEPING
         coord.async_wake_camera = AsyncMock(return_value=True)
         hass = coord.hass
+        hass.async_create_task = MagicMock(
+            side_effect=lambda coro: asyncio.ensure_future(coro)
+        )
 
         manager = RecordingManager(hass, coord)
         manager._storage_path = tmp_path / "media"
@@ -282,6 +288,9 @@ class TestRecordingManager:
             ) as MockSession:
                 mock_session_instance = MagicMock()
                 mock_session_instance.async_start = AsyncMock(return_value=True)
+                mock_session_instance.async_wait_clean_start = AsyncMock(
+                    return_value=True
+                )
                 mock_session_instance._output_path = str(tmp_path / "test.mp4.tmp")
                 MockSession.return_value = mock_session_instance
 
@@ -291,14 +300,19 @@ class TestRecordingManager:
                 ):
                     result = await manager.async_start_recording()
 
+        await asyncio.sleep(0)  # the wake runs in the background
         assert result is True
-        coord.async_wake_camera.assert_awaited_once()
+        coord.async_wake_camera.assert_awaited_once_with(force=True)
 
     @pytest.mark.asyncio
-    async def test_start_recording_wake_fails(
+    async def test_start_recording_wake_unconfirmed_still_records(
         self, mock_recording_coordinator, tmp_path
     ) -> None:
-        """Recording fails when camera cannot be woken."""
+        """A camera that does not confirm the wake is recorded anyway.
+
+        Seen on a real camera: no wake confirmation within the timeout,
+        yet the stream started. Snapshots and live view go on as well.
+        """
         from custom_components.tuya_peephole.models import CameraState
         from custom_components.tuya_peephole.recorder import RecordingManager
 
@@ -306,6 +320,9 @@ class TestRecordingManager:
         coord.camera_state = CameraState.SLEEPING
         coord.async_wake_camera = AsyncMock(return_value=False)
         hass = coord.hass
+        hass.async_create_task = MagicMock(
+            side_effect=lambda coro: asyncio.ensure_future(coro)
+        )
 
         manager = RecordingManager(hass, coord)
         manager._storage_path = tmp_path / "media"
@@ -317,10 +334,27 @@ class TestRecordingManager:
             side_effect=lambda fn, *args: fn(*args) if args else fn()
         )
         with patch("shutil.disk_usage", return_value=mock_usage):
-            result = await manager.async_start_recording()
+            with patch(
+                "custom_components.tuya_peephole.recorder.RecordingSession"
+            ) as MockSession:
+                mock_session_instance = MagicMock()
+                mock_session_instance.async_start = AsyncMock(return_value=True)
+                mock_session_instance.async_wait_clean_start = AsyncMock(
+                    return_value=True
+                )
+                mock_session_instance._output_path = str(tmp_path / "test.mp4.tmp")
+                MockSession.return_value = mock_session_instance
 
-        assert result is False
-        assert manager._active_session is None
+                with patch(
+                    "custom_components.tuya_peephole.recorder.async_call_later",
+                    return_value=MagicMock(),
+                ):
+                    result = await manager.async_start_recording()
+
+        await asyncio.sleep(0)
+        assert result is True
+        assert manager._active_session is mock_session_instance
+        coord.async_wake_camera.assert_awaited_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_cleanup_old_recordings(
@@ -400,6 +434,7 @@ class TestRecordingManager:
         assert manager._retention_days == 14
         assert manager._duration == 120
         assert manager._recording_enabled is False
+        assert manager.continuous_enabled is False
 
     @pytest.mark.asyncio
     async def test_motion_callback_triggers_recording(
