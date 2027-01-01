@@ -1,0 +1,178 @@
+"""One non-blocking, extendable clip from the shared camera stream."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+
+from .const import EVENT_RECORDING_FAILED, EVENT_RECORDING_SAVED
+from .mp4 import Mp4Writer
+from .preroll import AccessUnit
+
+COLD_TIMEOUT = 60
+MAX_DURATION = 300
+# At most one live batch being muxed and one waiting, independent of the
+# initial history (shared references to the bounded ring, never copied).
+MAX_PENDING_BYTES = 8 * 1024 * 1024
+MAX_PENDING_UNITS = 512
+
+
+class Clip:
+    """Collect on the event loop and serialize all file operations off it."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        filename: str,
+        now: float,
+        duration: int,
+        history: list[AccessUnit],
+    ) -> None:
+        self._hass = hass
+        self._filename = filename
+        self._called = now
+        self._duration = duration
+        self._history = history
+        self._cold = not history
+        self._need_key = self._cold
+        self._finalizing = False
+        self._first = history[0] if history else None
+        self._end = now + duration
+        if self._first is not None:
+            self._end = min(self._end, self._first.time + MAX_DURATION)
+        self._pending: list[AccessUnit] = []
+        self._bytes = 0
+        self._changed = asyncio.Event()
+        self._failure: str | None = None
+
+    def extend(self, now: float, duration: int) -> None:
+        """Keep the original path and start, never shorten a recording."""
+        if self._finalizing:
+            return
+        self._end = max(self._end, now + duration)
+        if self._first is not None:
+            self._end = min(self._end, self._first.time + MAX_DURATION)
+
+    def fail(self, reason: str) -> None:
+        """Wake the writer for an orderly abort, including during unload."""
+        self._failure = reason
+        self._changed.set()
+
+    def feed(self, unit: AccessUnit) -> None:
+        """Accept live pictures even while preparing or writing the history."""
+        if self._failure or self._finalizing:
+            return
+        if self._first is None:
+            if not unit.keyframe or unit.time > self._called + COLD_TIMEOUT:
+                return
+            self._first = unit
+            self._end = max(self._end, unit.time + self._duration)
+        if unit.time > self._end:
+            self._need_key = True
+            return
+        # The parser restarts at a self-contained keyframe per connection.
+        # An MP4 track has just one codec configuration. Leave a gap if a
+        # reconnect delivers a different one instead of corrupting the file.
+        if unit.config != self._first.config or unit.codec != self._first.codec:
+            self._need_key = True
+            return
+        if self._need_key and not unit.keyframe:
+            return
+        self._need_key = False
+        self._bytes += len(unit.data)
+        if self._bytes > MAX_PENDING_BYTES or len(self._pending) >= MAX_PENDING_UNITS:
+            self.fail("Recording writer fell behind")
+            return
+        self._pending.append(unit)
+        self._changed.set()
+
+    async def _job(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Never race cleanup against an executor job during cancellation."""
+        # HA cancels its tracked executor futures directly at shutdown.
+        # Keep this future private so shield also protects the actual I/O.
+        job = asyncio.get_running_loop().run_in_executor(None, func, *args)
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            if self._finalizing:
+                # Atomic publication may already have succeeded. The file's
+                # actual outcome determines which event to send.
+                return await job
+            await asyncio.gather(job, return_exceptions=True)
+            raise
+
+    async def _write(self, writer: Mp4Writer) -> None:
+        """Drain bounded batches until the current (possibly extended) end."""
+        loop = asyncio.get_running_loop()
+        if self._history:
+            await self._job(writer.write, self._history)
+            self._history = []
+        while not self._failure:
+            if self._pending:
+                batch, self._pending = self._pending, []
+                self._bytes = 0
+                await self._job(writer.write, batch)
+                del batch
+                continue
+            deadline = self._end if self._first else self._called + COLD_TIMEOUT
+            if loop.time() >= deadline:
+                if self._first is None:
+                    self.fail("Timed out waiting for a complete keyframe")
+                return
+            self._changed.clear()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._changed.wait()
+            except TimeoutError:
+                # A second call may have extended the deadline.
+                continue
+
+    async def async_run(self, start: Callable[[], None]) -> None:
+        """Validate the path before waking a cold camera, then publish one event."""
+        writer = Mp4Writer(self._hass, self._filename)
+        try:
+            await self._job(writer.prepare)
+            if not self._failure:
+                start()
+                await self._write(writer)
+            if self._failure:
+                return
+            first = self._first
+            assert first is not None
+            end = self._end
+            self._finalizing = True
+            size = await self._job(writer.finish, end)
+        except asyncio.CancelledError:
+            self.fail("Recording cancelled")
+            raise
+        except FileExistsError:
+            self.fail("File already exists")
+        except PermissionError:
+            self.fail("Path is not allowed or not writable")
+        except Exception as err:  # noqa: BLE001 - report muxer and filesystem failures
+            self.fail(f"Recording failed ({type(err).__name__})")
+        else:
+            self._failure = None  # success wins over unload during finish()
+            self._hass.bus.async_fire(
+                EVENT_RECORDING_SAVED,
+                {
+                    "path": self._filename,
+                    "duration": end - first.time,
+                    "lookback": max(0.0, self._called - first.time),
+                    "size": size,
+                    "cold": self._cold,
+                    "delay": max(0.0, first.time - self._called),
+                },
+            )
+        finally:
+            if self._failure:
+                try:
+                    await self._job(writer.abort)
+                finally:
+                    self._hass.bus.async_fire(
+                        EVENT_RECORDING_FAILED,
+                        {"path": self._filename, "reason": self._failure},
+                    )

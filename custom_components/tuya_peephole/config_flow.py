@@ -22,8 +22,11 @@ from .const import (
     CONF_EMAIL,
     CONF_LOCAL_KEY,
     CONF_PASSWORD,
+    CONF_PREROLL_SECONDS,
     CONF_REGION,
+    CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    DEFAULT_PREROLL_SECONDS,
     DOMAIN,
     REGION_NAMES,
     REGIONS,
@@ -47,8 +50,12 @@ class TuyaPeepholeConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
     _reauth_entry: ConfigEntry | None = None
     _api: TuyaSmartAPI | None = None
-    _devices: list[dict[str, Any]] = []
-    _credentials: dict[str, Any] = {}
+
+    def __init__(self) -> None:
+        """Keep mutable flow data local to this instance."""
+        super().__init__()
+        self._devices: list[dict[str, Any]] = []
+        self._credentials: dict[str, Any] = {}
 
     @staticmethod
     @callback
@@ -277,16 +284,25 @@ class TuyaPeepholeOptionsFlow(OptionsFlow):
         """Show and save the options."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
+        options = self._entry.options
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
                     vol.Required(
                         CONF_STREAM_ON_MOTION,
-                        default=self._entry.options.get(
-                            CONF_STREAM_ON_MOTION, False
-                        ),
+                        default=options.get(CONF_STREAM_ON_MOTION, False),
                     ): bool,
+                    vol.Required(
+                        CONF_STANDBY_STREAM,
+                        default=options.get(CONF_STANDBY_STREAM, False),
+                    ): bool,
+                    vol.Required(
+                        CONF_PREROLL_SECONDS,
+                        default=options.get(
+                            CONF_PREROLL_SECONDS, DEFAULT_PREROLL_SECONDS
+                        ),
+                    ): vol.All(int, vol.Range(min=0, max=60)),
                 }
             ),
         )

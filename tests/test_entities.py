@@ -42,8 +42,8 @@ class TestTuyaPeepholeEntityBase:
 
     def test_entity_device_info(self, mock_coordinator) -> None:
         """Entity provides DeviceInfo with correct identifiers, manufacturer, model."""
-        from custom_components.tuya_peephole.entity import TuyaPeepholeEntity
         from custom_components.tuya_peephole.const import DOMAIN
+        from custom_components.tuya_peephole.entity import TuyaPeepholeEntity
 
         entity = TuyaPeepholeEntity(mock_coordinator, "test_key", "Test Name")
 
@@ -95,8 +95,9 @@ class TestTuyaMotionSensor:
         self, mock_coordinator
     ) -> None:
         """[SENS-01] Motion sensor has device_class=MOTION."""
-        from custom_components.tuya_peephole.binary_sensor import TuyaMotionSensor
         from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+
+        from custom_components.tuya_peephole.binary_sensor import TuyaMotionSensor
 
         sensor = TuyaMotionSensor(mock_coordinator)
 

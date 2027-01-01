@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -27,7 +28,7 @@ class TestTuyaMQTTClientInit:
         with patch.object(mqtt, "Client", wraps=mqtt.Client) as mock_client_cls:
             from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
-            client = TuyaMQTTClient(mock_hass_with_loop)
+            TuyaMQTTClient(mock_hass_with_loop)
 
             mock_client_cls.assert_called_once_with(
                 callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -277,7 +278,7 @@ class TestMotionParsing:
     """Motion detection from the camera's DPS event payloads."""
 
     # Shape of the event a real peephole sent on PIR motion (DPS 212)
-    IPC_MOTION_EVENT = {
+    IPC_MOTION_EVENT: ClassVar[dict] = {
         "v": "4.0",
         "bucket": "ty-eu-storage30",
         "cmd": "ipc_motion",
@@ -375,8 +376,9 @@ class TestTuyaMQTTClientCallbacks:
         self, mock_hass_with_loop
     ) -> None:
         """[MQTT-01] on_connect sets the connected event on success."""
-        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
         import paho.mqtt.client as mqtt
+
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         client = TuyaMQTTClient(mock_hass_with_loop)
 
@@ -391,8 +393,9 @@ class TestTuyaMQTTClientCallbacks:
         self, mock_hass_with_loop
     ) -> None:
         """on_connect invokes the user-provided connected callback."""
-        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
         import paho.mqtt.client as mqtt
+
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         client = TuyaMQTTClient(mock_hass_with_loop)
         connected_cb = MagicMock()
@@ -408,8 +411,9 @@ class TestTuyaMQTTClientCallbacks:
         self, mock_hass_with_loop
     ) -> None:
         """[MQTT-04] on_disconnect clears the connected event."""
-        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
         import paho.mqtt.client as mqtt
+
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         client = TuyaMQTTClient(mock_hass_with_loop)
 
@@ -428,8 +432,9 @@ class TestTuyaMQTTClientCallbacks:
         self, mock_hass_with_loop
     ) -> None:
         """on_disconnect invokes the user-provided disconnected callback."""
-        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
         import paho.mqtt.client as mqtt
+
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         client = TuyaMQTTClient(mock_hass_with_loop)
         disconnected_cb = MagicMock()

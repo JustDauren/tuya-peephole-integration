@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    ServiceValidationError,
+)
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.event import async_track_time_interval
@@ -24,14 +30,23 @@ from .const import (
     CONF_EMAIL,
     CONF_LOCAL_KEY,
     CONF_PASSWORD,
+    CONF_PREROLL_SECONDS,
     CONF_REGION,
+    CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    DEFAULT_PREROLL_SECONDS,
     DOMAIN,
     REGIONS,
+    SERVICE_RECORD_CLIP,
     TOKEN_REFRESH_HOURS,
 )
 from .coordinator import TuyaPeepholeCoordinator
 from .exceptions import TuyaApiError, TuyaAuthError
+from .mp4 import is_clip_filename
+
+if TYPE_CHECKING:
+    from homeassistant.core import ServiceCall
+    from homeassistant.helpers.typing import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +69,60 @@ REMOVED_ENTITY_KEYS = (
     "camera_awake",
     "wake_camera",
 )
+
+
+def _clip_filename(value: str) -> str:
+    """Check syntax here. The writer checks the allowlist and disk off-loop."""
+    if not is_clip_filename(value):
+        raise vol.Invalid("An absolute path ending in .mp4 is required")
+    return value
+
+
+def _seconds(value: object) -> int:
+    """Accept whole seconds, including integral floats from number selectors."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise vol.Invalid("Use a whole number of seconds")
+    return value
+
+
+RECORD_CLIP_SCHEMA = vol.Schema(
+    {
+        vol.Required("filename"): vol.All(str, _clip_filename),
+        vol.Optional("duration", default=20): vol.All(
+            _seconds, vol.Range(min=1, max=300)
+        ),
+        vol.Optional("lookback", default=10): vol.All(
+            _seconds, vol.Range(min=0, max=60)
+        ),
+        vol.Optional("config_entry_id"): str,
+    }
+)
+
+
+@callback
+def _async_record_clip(call: ServiceCall) -> None:
+    """Start or extend a clip on one loaded camera."""
+    entries = call.hass.data.get(DOMAIN, {})
+    entry_id = call.data.get("config_entry_id")
+    if entry_id is None and len(entries) == 1:
+        entry_id = next(iter(entries))
+    if entry_id not in entries:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="select_camera"
+        )
+    entries[entry_id].live_stream.record_clip(
+        call.data["filename"], call.data["duration"], call.data["lookback"]
+    )
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the action once, independently of entry reloads."""
+    hass.services.async_register(
+        DOMAIN, SERVICE_RECORD_CLIP, _async_record_clip, schema=RECORD_CLIP_SCHEMA
+    )
+    return True
 
 
 def _async_remove_stale_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -98,15 +167,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, api, entry.data[CONF_DEVICE_ID], entry.data[CONF_LOCAL_KEY]
     )
 
-    coordinator.stream_on_motion = entry.options.get(CONF_STREAM_ON_MOTION, False)
-
     # Connect MQTT explicitly (don't rely on _async_setup being called by DUC)
     try:
         await coordinator.async_connect_mqtt()
-        _LOGGER.info("MQTT connected for device %s", entry.data[CONF_DEVICE_ID])
+        _LOGGER.debug("MQTT connected")
     except Exception as err:
-        _LOGGER.error("MQTT connection failed: %s", err)
-        raise ConfigEntryNotReady(f"MQTT connection failed: {err}") from err
+        raise ConfigEntryNotReady("MQTT connection failed") from err
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -114,6 +180,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _async_remove_stale_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await _async_options_updated(hass, entry)
 
     # Proactive token refresh every 6 hours (before session expiry)
     async def _async_refresh_token(_now) -> None:
@@ -126,10 +193,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Token refresh failed: authentication error, starting reauth"
             )
             entry.async_start_reauth(hass)
-        except TuyaApiError as err:
-            _LOGGER.warning(
-                "Token refresh failed, will retry next interval: %s", err
-            )
+        except TuyaApiError:
+            _LOGGER.warning("Token refresh failed, will retry next interval")
 
     unsub = async_track_time_interval(
         hass, _async_refresh_token, TOKEN_REFRESH_INTERVAL
@@ -137,17 +202,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(unsub)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
-    _LOGGER.info(
-        "Tuya Peephole integration set up for device %s",
-        entry.data[CONF_DEVICE_ID],
-    )
+    _LOGGER.debug("Tuya Peephole integration set up")
     return True
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Apply changed options without reconnecting."""
+    """Apply initial or updated options without reloading the entry."""
     coordinator: TuyaPeepholeCoordinator = hass.data[DOMAIN][entry.entry_id]
     coordinator.stream_on_motion = entry.options.get(CONF_STREAM_ON_MOTION, False)
+    coordinator.live_stream.configure(
+        entry.options.get(CONF_STANDBY_STREAM, False),
+        entry.options.get(CONF_PREROLL_SECONDS, DEFAULT_PREROLL_SECONDS),
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

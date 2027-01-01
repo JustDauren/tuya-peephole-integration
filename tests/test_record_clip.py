@@ -1,0 +1,433 @@
+"""Standby, wake, camera sharing and asynchronous clip lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from custom_components.tuya_peephole import live_stream as ls
+from custom_components.tuya_peephole import recorder, snapshot
+from custom_components.tuya_peephole.camera import TuyaPeepholeCamera
+from custom_components.tuya_peephole.const import (
+    EVENT_RECORDING_FAILED,
+    EVENT_RECORDING_SAVED,
+)
+from custom_components.tuya_peephole.preroll import AccessUnitParser
+
+_PICTURES = AccessUnitParser().feed(
+    (Path(__file__).parent / "fixtures" / "camera_hevc.h265").read_bytes(), 0
+)
+_WAIT = 3
+
+
+class _Session:
+    """Expose the two independent outputs of the shared receiver."""
+
+    def __init__(self, coordinator, use_relays):
+        self.live = coordinator.live_stream
+        self.use_relays = use_relays
+        self.frames = asyncio.Queue()
+        self.ended = self.stopped = self.connected = self.decoding = False
+        self.decoded = 10
+        self._coord = coordinator
+
+    async def async_start(self):
+        assert self._coord.camera_lock.locked()
+        assert all(previous.stopped for previous in self._coord.sessions)
+        self._coord.sessions.append(self)
+        self.connected = self._coord.connect
+        return self.connected
+
+    def send(self, index=0, offset=0):
+        unit = replace(
+            _PICTURES[index], time=asyncio.get_running_loop().time() + offset
+        )
+        self.live.on_packet()
+        self.live.on_unit(unit)
+        self.frames.put_nowait(index if self.decoding else None)
+        return unit
+
+    def disconnect(self):
+        self.ended = True
+        self.frames.put_nowait(None)
+
+    async def async_next_frame(self, timeout):
+        return await self.frames.get()
+
+    async def async_video_packets(self):
+        return 1
+
+    async def async_stop(self):
+        await asyncio.sleep(0)
+        self.stopped = True
+
+
+@pytest.fixture
+def coord(mock_recording_coordinator, monkeypatch):
+    coordinator = mock_recording_coordinator
+    coordinator.connect = True
+    coordinator.sessions = []
+    coordinator.hass.async_create_background_task = lambda coro, name: (
+        asyncio.create_task(coro, name=name)
+    )
+    coordinator.hass.async_add_executor_job = asyncio.to_thread
+    coordinator.live_stream = ls.LiveStream(coordinator)
+    monkeypatch.setattr(ls, "LiveSession", _Session)
+    monkeypatch.setattr(ls, "frame_to_jpeg", MagicMock(return_value=b"jpeg"))
+    monkeypatch.setattr(ls, "LIVE_IDLE_TIMEOUT", 0.01)
+    return coordinator
+
+
+async def _until(predicate):
+    async with asyncio.timeout(_WAIT):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+async def _standby(coord):
+    coord.live_stream.configure(True, 15)
+    await _until(lambda: coord.sessions)
+    return coord.sessions[0]
+
+
+async def _event(coord, name):
+    await _until(lambda: coord.live_stream._recording is None)
+    fire = coord.hass.bus.async_fire
+    fire.assert_called_once()
+    event, data = fire.call_args.args
+    assert event == name
+    return data
+
+
+@pytest.mark.asyncio
+async def test_standby_demand_and_diagnostics(coord):
+    live = coord.live_stream
+    camera = TuyaPeepholeCamera(coord)
+    assert not live.active
+    first = await _standby(coord)
+    assert not first.decoding
+    live.warm_up(10)
+    first.send()
+    await asyncio.sleep(0)
+    ls.frame_to_jpeg.assert_not_called()
+    attrs = camera.extra_state_attributes
+    assert attrs["standby_stream"] and attrs["video_arriving"]
+    assert attrs["last_video_packet"].endswith("+00:00")
+    assert attrs["reconnects"] == 0
+    with live.open() as viewer:
+        assert first.decoding
+        first.send(1)
+        assert await asyncio.wait_for(viewer.async_next_jpeg(), _WAIT) == b"jpeg"
+    assert not first.decoding and live.last_jpeg is None
+    snap = asyncio.create_task(snapshot.async_capture_snapshot(coord))
+    await _until(lambda: first.decoding)
+    first.send(2)
+    assert await asyncio.wait_for(snap, _WAIT) == b"jpeg"
+    assert not first.decoding and len(coord.sessions) == 1
+    first.disconnect()
+    await _until(lambda: len(coord.sessions) == 2)
+    assert not live.video_arriving and not live._ring.snapshot(0)
+    attrs = camera.extra_state_attributes
+    assert attrs["reconnects"] == 1 and attrs["last_session_seconds"] >= 0
+    assert attrs["last_video_packet"] is not None
+    live.configure(False, 15)
+    await _until(lambda: coord.sessions[-1].stopped)
+    assert not live.active
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disabling_standby_keeps_viewer(coord):
+    live = coord.live_stream
+    first = await _standby(coord)
+    with live.open() as viewer:
+        live.configure(False, 15)
+        first.send()
+        assert await asyncio.wait_for(viewer.async_next_jpeg(), _WAIT) == b"jpeg"
+        assert len(coord.sessions) == 1
+    await _until(lambda: first.stopped)
+
+
+@pytest.mark.asyncio
+async def test_standby_backoff_caps_and_resets_on_encoded_video(coord, monkeypatch):
+    live = coord.live_stream
+    delays = []
+
+    async def backoff(delay):
+        delays.append(delay)
+        if len(delays) == 8:
+            coord.connect = True
+        if len(delays) == 9:
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(live, "_async_backoff", backoff)
+    coord.connect = False
+    live.configure(True, 15)
+    await _until(lambda: coord.sessions and coord.sessions[-1].connected)
+    assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+    assert len(coord.sessions) == 8 * ls.LIVE_ATTEMPTS + 1
+    session = coord.sessions[-1]
+    session.send()
+    coord.connect = False
+    session.disconnect()
+    await _until(lambda: len(delays) == 9)
+    assert delays[-1] == 5
+    assert coord.async_wake_camera.await_count == len(coord.sessions)
+    await live.async_shutdown()
+    assert not coord.camera_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_backoff_survives_mqtt_loss_and_clip_interrupts_wait(coord, tmp_path):
+    live = coord.live_stream
+    coord.mqtt_client.is_connected = False
+    live.configure(True, 15)
+    await asyncio.sleep(0.02)
+    assert live.active and not coord.sessions
+    coord.mqtt_client.is_connected = True
+    live.record_clip(str(tmp_path / "wake.mp4"), 0.05, 0)
+    await _until(lambda: coord.sessions)
+    coord.sessions[0].send()
+    assert (await _event(coord, EVENT_RECORDING_SAVED))["cold"]
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hot_clip_extends_once_and_survives_reconnect(
+    coord, tmp_path, monkeypatch
+):
+    av = pytest.importorskip("av")
+    path = tmp_path / "hot.mp4"
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send(0, -14)
+    session.send(0, -8)
+    session.send(1, -6)
+    session.send(6, -2)
+    session.send(7, -0.1)
+    live.record_clip(str(path), 0.12, 5)
+    assert not path.exists()
+    session.send(8)
+    live.record_clip(str(tmp_path / "ignored.mp4"), 0.35, 10)
+    live.record_clip(str(tmp_path / "also-ignored.mp4"), 0.01, 0)
+    # Neither a timed-out snapshot nor the last viewer should steal the lock.
+    monkeypatch.setattr(snapshot, "SNAPSHOT_NO_FRAME_TIMEOUT", 0.02)
+    with live.open():
+        live.configure(False, 15)
+    assert await asyncio.wait_for(snapshot.async_capture_snapshot(coord), _WAIT) is None
+    assert live.active and not session.stopped and not session.decoding
+    session.disconnect()
+    await _until(lambda: len(coord.sessions) == 2)
+    assert not live._ring.snapshot(0)
+    coord.sessions[-1].send(0)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    assert list(tmp_path.iterdir()) == [path]
+    assert data["path"] == str(path)
+    assert data["size"] == path.stat().st_size
+    assert data["cold"] is False and data["delay"] == 0
+    assert data["lookback"] == pytest.approx(8, abs=0.1)
+    assert data["duration"] == pytest.approx(data["lookback"] + 0.35, abs=0.05)
+    with av.open(path) as clip:
+        frames = list(clip.decode(video=0))
+        assert len(frames) == 6
+        assert all(not frame.is_corrupt for frame in frames)
+    await live.async_shutdown()
+    assert not live.active and not coord.camera_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_cold_waits_for_key_and_negotiates_during_wake(
+    coord, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ls, "WAKE_HEAD_START", 0.01)
+    waiting = asyncio.Event()
+
+    async def unconfirmed(force):
+        assert force
+        waiting.set()
+        await asyncio.Event().wait()
+
+    coord.async_wake_camera.side_effect = unconfirmed
+    live = coord.live_stream
+    live.record_clip(str(tmp_path / "cold.mp4"), 0.1, 10)
+    await _until(lambda: waiting.is_set() and coord.sessions)
+    session = coord.sessions[0]
+    session.send(2)
+    await asyncio.sleep(0.12)
+    assert live._recording is not None and not session.decoding
+    session.send(0)
+    session.send(1)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    assert data["lookback"] == 0 and data["cold"] is True
+    assert data["delay"] >= 0.12 and data["duration"] == pytest.approx(0.1)
+    ls.frame_to_jpeg.assert_not_called()
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_overflow_fails_instead_of_growing(coord, tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder, "MAX_PENDING_UNITS", 1)
+    live = coord.live_stream
+    path = tmp_path / "overflow.mp4"
+    live.record_clip(str(path), 20, 0)
+    await _until(lambda: coord.sessions)
+    coord.sessions[0].send()
+    coord.sessions[0].send(1)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Recording writer fell behind"}
+    assert not list(tmp_path.iterdir())
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["timeout", "denied", "unload", "existing"])
+async def test_failure_event_and_cleanup(coord, tmp_path, monkeypatch, reason):
+    live = coord.live_stream
+    path = tmp_path / "clip.mp4"
+    if reason == "timeout":
+        monkeypatch.setattr(recorder, "COLD_TIMEOUT", 0.05)
+    elif reason == "denied":
+        coord.hass.config.is_allowed_path.return_value = False
+    elif reason == "existing":
+        path.write_bytes(b"keep")
+    live.record_clip(str(path), 1, 0)
+    if reason == "unload":
+        await _until(lambda: coord.sessions)
+        coord.sessions[0].send()
+        await live.async_shutdown()
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data["path"] == str(path) and data["reason"]
+    if reason in ("denied", "existing"):
+        coord.async_wake_camera.assert_not_called()
+    if reason == "existing":
+        assert path.read_bytes() == b"keep"
+    else:
+        assert not list(tmp_path.iterdir())
+    await live.async_shutdown()
+    assert not live.active and not coord.camera_lock.locked()
+
+
+def test_duration_cap_includes_actual_preroll(mock_hass):
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 50, 10, [_PICTURES[0]])
+    clip.extend(55, 300)
+    assert clip._end == 300
+
+
+@pytest.mark.asyncio
+async def test_unload_during_atomic_publication_emits_only_saved(
+    coord, tmp_path, monkeypatch
+):
+    finishing, release = asyncio.Event(), threading.Event()
+    finish = recorder.Mp4Writer.finish
+    loop = asyncio.get_running_loop()
+
+    def delayed(writer, end):
+        loop.call_soon_threadsafe(finishing.set)
+        assert release.wait(_WAIT)
+        return finish(writer, end)
+
+    monkeypatch.setattr(recorder.Mp4Writer, "finish", delayed)
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send()
+    live.record_clip(str(tmp_path / "final.mp4"), 0.02, 1)
+    await asyncio.wait_for(finishing.wait(), _WAIT)
+    unload = asyncio.create_task(live.async_shutdown())
+    await asyncio.sleep(0)
+    live._recording.cancel()
+    release.set()
+    await asyncio.wait_for(unload, _WAIT)
+    assert (await _event(coord, EVENT_RECORDING_SAVED))["size"] > 0
+
+
+@pytest.mark.asyncio
+async def test_snapshot_shares_clip_even_while_path_check_is_pending(
+    coord, tmp_path, monkeypatch
+):
+    live = coord.live_stream
+    standalone = MagicMock()
+    monkeypatch.setattr(snapshot, "_async_capture_from_stream", standalone)
+    live.record_clip(str(tmp_path / "shared.mp4"), 0.1, 0)
+    image = asyncio.create_task(snapshot.async_capture_snapshot(coord))
+    await _until(lambda: coord.sessions and coord.sessions[0].decoding)
+    session = coord.sessions[0]
+    session.send()
+    assert await asyncio.wait_for(image, _WAIT) == b"jpeg"
+    assert not session.decoding
+    session.send(1)
+    assert (await _event(coord, EVENT_RECORDING_SAVED))["cold"]
+    standalone.assert_not_called()
+    assert len(coord.sessions) == 1
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_stale_or_disabled_history_waits_for_another_key(
+    coord, tmp_path, disabled
+):
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send(0, -10)
+    if disabled:
+        live.configure(True, 0)
+        session.send()
+    else:
+        assert not live.video_arriving
+    live.record_clip(str(tmp_path / "new-key.mp4"), 0.05, 10)
+    session.send(1)
+    session.send(6)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    assert data["cold"] and data["lookback"] == 0
+    await live.async_shutdown()
+
+
+def test_incompatible_video_leaves_gap_until_matching_key(mock_hass):
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 0, 10, [_PICTURES[0]])
+    clip.feed(replace(_PICTURES[0], config=(b"changed",)))
+    clip.feed(_PICTURES[1])
+    clip.feed(_PICTURES[6])
+    assert clip._pending == [_PICTURES[6]]
+
+
+@pytest.mark.asyncio
+async def test_mqtt_recovery_resumes_standby_without_viewers(coord):
+    live = coord.live_stream
+    coord.mqtt_client.is_connected = False
+    live.configure(True, 15)
+    await _until(lambda: coord.camera_lock.locked())
+    coord.mqtt_client.is_connected = True
+    live.mqtt_reconnected()
+    await _until(lambda: coord.sessions)
+    assert not coord.sessions[0].decoding
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_peer_failure_and_cancellation_share_hangup(mock_recording_coordinator):
+    session = ls.LiveSession(mock_recording_coordinator)
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def close():
+        closing.set()
+        await release.wait()
+
+    session._pc = MagicMock()
+    session._pc.close = MagicMock(side_effect=close)
+    peer_failed = asyncio.create_task(session.async_stop())
+    await asyncio.wait_for(closing.wait(), _WAIT)
+    owner = asyncio.create_task(session.async_stop())
+    await asyncio.sleep(0)
+    owner.cancel()
+    await asyncio.sleep(0)
+    assert not owner.done()
+    release.set()
+    await asyncio.wait_for(peer_failed, _WAIT)
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    session._pc.close.assert_called_once()

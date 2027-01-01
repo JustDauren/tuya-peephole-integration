@@ -78,11 +78,6 @@ _HEVC_AU_START_TYPES = frozenset(
     }
 )
 
-# Diagnostics: how many raw RTP payloads to log (debug level) for the
-# current session. Reset at each session start.
-_PAYLOAD_LOG_LIMIT = 12
-_payload_log_remaining = 0
-
 
 def patch_aiortc_h264_depayloader(h264_module: Any = None) -> bool:
     """Make aiortc's H.264 depayloader keep the camera's HEVC NAL units.
@@ -108,16 +103,6 @@ def patch_aiortc_h264_depayloader(h264_module: Any = None) -> bool:
     original_parse = descriptor_cls.parse.__func__
 
     def parse(cls, data: bytes):  # type: ignore[no-untyped-def]
-        global _payload_log_remaining
-        if _payload_log_remaining > 0 and _LOGGER.isEnabledFor(logging.DEBUG):
-            _payload_log_remaining -= 1
-            shown = data if len(data) <= 64 else data[:24]
-            _LOGGER.debug(
-                "RTP video payload len=%d: %s%s",
-                len(data),
-                shown.hex(" "),
-                "" if shown is data else " ...",
-            )
         for start_code in _ANNEXB_START_CODES:
             if data.startswith(start_code) and len(data) > len(start_code):
                 data = data[len(start_code):]
@@ -271,6 +256,7 @@ JITTER_HOLE_TIMEOUT = 1.0  # seconds a gap may stall the buffer
 def make_hole_skipping_jitter_buffer(
     jitterbuffer_module: Any = None,
     clock: Callable[[], float] = time.monotonic,
+    on_packet: Callable[[], None] | None = None,
 ) -> Any:
     """Return a JitterBuffer subclass that suits the camera's stream.
 
@@ -341,6 +327,8 @@ def make_hole_skipping_jitter_buffer(
                 self._origin = None  # everything dropped; reseed on next add
 
         def add(self, packet: Any, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            if on_packet is not None:
+                on_packet()
             # Newer aiortc passes extra arguments (e.g. retransmitted=);
             # hand them to the stock buffer unchanged.
             seq = packet.sequence_number
@@ -391,10 +379,12 @@ def make_hole_skipping_jitter_buffer(
     return HoleSkippingJitterBuffer
 
 
-def install_hole_skipping_jitter_buffer(receiver: Any) -> bool:
+def install_hole_skipping_jitter_buffer(
+    receiver: Any, on_packet: Callable[[], None] | None = None
+) -> bool:
     """Swap a fresh video RTCRtpReceiver's jitter buffer for one that skips
     lost packets quickly. Must run before any packet is received."""
-    buffer_cls = make_hole_skipping_jitter_buffer()
+    buffer_cls = make_hole_skipping_jitter_buffer(on_packet=on_packet)
     attr = "_RTCRtpReceiver__jitter_buffer"
     current = getattr(receiver, attr, None)
     if buffer_cls is None or current is None or not current._is_video:
@@ -450,7 +440,7 @@ def build_aiortc_ice_servers(p2p_ices: list[dict[str, Any]]) -> list[Any]:
         for uri in uris:
             normalized = normalize_ice_uri(uri)
             if normalized is None:
-                _LOGGER.debug("Skipping ICE URI aiortc cannot use: %s", uri)
+                _LOGGER.debug("Skipping ICE URI aiortc cannot use")
             else:
                 usable.append(normalized)
         if not usable:
@@ -470,6 +460,7 @@ class ServerWebRTCSession:
 
     Subclasses override the media hooks:
     - _setup_media(): called once the PeerConnection exists
+    - _setup_video_receiver(receiver): called before its decoder starts
     - _async_on_video_track(track): called when the camera's video arrives
     - _async_close_media(): called first during async_stop()
     """
@@ -497,6 +488,7 @@ class ServerWebRTCSession:
         self._answer_sdp: str | None = None
         self._started = False
         self._stopped = False
+        self._stop_task: asyncio.Task[None] | None = None
 
         # MQTT signaling state
         self._subscribe_topic: str | None = None
@@ -509,6 +501,9 @@ class ServerWebRTCSession:
 
     def _setup_media(self) -> None:
         """Prepare media sinks after the PeerConnection is created."""
+
+    def _setup_video_receiver(self, receiver: Any) -> None:
+        """Adjust the receiver before media starts."""
 
     async def _async_on_video_track(self, track: Any) -> None:
         """Handle the camera's video track."""
@@ -524,14 +519,11 @@ class ServerWebRTCSession:
         Returns True if the session started successfully, False on any error.
         """
         if not AIORTC_AVAILABLE:
-            _LOGGER.error(
+            _LOGGER.debug(
                 "aiortc is not installed -- cannot create %s session",
                 self._label,
             )
             return False
-
-        global _payload_log_remaining
-        _payload_log_remaining = _PAYLOAD_LOG_LIMIT
 
         try:
             # Step 1: Fetch WebRTC config from Tuya API
@@ -551,7 +543,7 @@ class ServerWebRTCSession:
             # receives the answer.
             uid = self._coordinator.msid
             if not uid:
-                _LOGGER.error(
+                _LOGGER.debug(
                     "Cannot start %s session: MQTT msid unknown", self._label
                 )
                 return False
@@ -576,12 +568,15 @@ class ServerWebRTCSession:
                 "video", direction="recvonly"
             )
             self._receiver = transceiver.receiver
-            install_hole_skipping_jitter_buffer(self._receiver)
+            install_hole_skipping_jitter_buffer(
+                self._receiver, self._coordinator.live_stream.on_packet
+            )
+            self._setup_video_receiver(self._receiver)
 
             # Step 6: Register track handler
             @self._pc.on("track")
             async def on_track(track: Any) -> None:
-                if track.kind == "video":
+                if track.kind == "video" and not self._stopped:
                     _LOGGER.debug(
                         "%s session received video track", self._label
                     )
@@ -597,7 +592,7 @@ class ServerWebRTCSession:
                 if state == "connected":
                     self.connected = True
                 if state == "failed":
-                    _LOGGER.warning(
+                    _LOGGER.debug(
                         "%s PeerConnection failed, stopping session",
                         self._label,
                     )
@@ -609,14 +604,11 @@ class ServerWebRTCSession:
 
             # Step 9: Generate signaling session ID
             self._session_id = generate_session_id()
-            _LOGGER.debug(
-                "%s signaling session: %s", self._label, self._session_id
-            )
 
             # Step 10: Subscribe to answer topic via MQTT
             mqtt_client = self._coordinator.mqtt_client
             if mqtt_client is None or not mqtt_client.is_connected:
-                _LOGGER.error(
+                _LOGGER.debug(
                     "Cannot start %s session: MQTT not connected",
                     self._label,
                 )
@@ -662,9 +654,7 @@ class ServerWebRTCSession:
             mqtt_client.publish(
                 self._publish_topic, offer_message, qos=1
             )
-            _LOGGER.debug(
-                "%s offer published to %s", self._label, self._publish_topic
-            )
+            _LOGGER.debug("%s offer published", self._label)
 
             # Step 12: Wait for SDP answer
             try:
@@ -673,7 +663,7 @@ class ServerWebRTCSession:
                     timeout=WEBRTC_SESSION_TIMEOUT,
                 )
             except TimeoutError:
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "%s SDP answer timed out after %ds",
                     self._label,
                     WEBRTC_SESSION_TIMEOUT,
@@ -682,7 +672,7 @@ class ServerWebRTCSession:
 
             # Step 13: Set remote description from received answer
             if self._answer_sdp is None:
-                _LOGGER.error(
+                _LOGGER.debug(
                     "%s answer SDP is None after event", self._label
                 )
                 return False
@@ -697,8 +687,11 @@ class ServerWebRTCSession:
             _LOGGER.debug("%s session started", self._label)
             return True
 
-        except Exception:
-            _LOGGER.exception("Failed to start %s session", self._label)
+        except Exception as err:  # noqa: BLE001 - redact signaling data
+            # SDP parsing errors can contain the original signaling data.
+            _LOGGER.debug(
+                "Failed to start %s session (%s)", self._label, type(err).__name__
+            )
             return False
         finally:
             if not self._started:
@@ -736,26 +729,26 @@ class ServerWebRTCSession:
             self._answer_event.set()
 
         elif msg_type == "candidate":
-            # aiortc handles ICE gathering internally -- log and skip
-            raw_candidate = msg_data.get("candidate", "")
-            _LOGGER.debug(
-                "%s received ICE candidate (ignored, aiortc gathers internally): %s",
-                self._label,
-                raw_candidate[:60] if raw_candidate else "",
-            )
+            _LOGGER.debug("%s received ICE candidate", self._label)
 
     async def async_stop(self) -> None:
-        """Stop the session and clean up resources."""
-        if self._stopped:
-            return
-        self._stopped = True
+        """Share teardown between a peer failure, cancellation and the owner."""
+        if self._stop_task is None:
+            self._stopped = True
+            self._stop_task = asyncio.create_task(self._async_close())
+        try:
+            await asyncio.shield(self._stop_task)
+        except asyncio.CancelledError:
+            # The owner must keep camera_lock until the peer really closed.
+            await self._stop_task
+            raise
 
+    async def _async_close(self) -> None:
+        """Close all remaining resources, even if an earlier step failed."""
         try:
             await self._async_close_media()
-        except Exception:
-            _LOGGER.debug(
-                "Error closing %s media", self._label, exc_info=True
-            )
+        except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
+            _LOGGER.debug("Error closing %s media", self._label)
 
         # Send disconnect via MQTT protocol 302
         mqtt_client = self._coordinator.mqtt_client
@@ -785,10 +778,8 @@ class ServerWebRTCSession:
                     msg_payload=build_disconnect_payload(),
                 )
                 mqtt_client.publish(self._publish_topic, message, qos=0)
-            except Exception:
-                _LOGGER.debug(
-                    "Error sending %s disconnect", self._label, exc_info=True
-                )
+            except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
+                _LOGGER.debug("Error sending %s disconnect", self._label)
 
         # Remove this session's MQTT callback and unsubscribe
         if (
@@ -800,20 +791,14 @@ class ServerWebRTCSession:
                     self._subscribe_topic, self._signaling_cb
                 )
                 mqtt_client.unsubscribe(self._subscribe_topic)
-            except Exception:
-                _LOGGER.debug(
-                    "Error during %s MQTT cleanup", self._label, exc_info=True
-                )
+            except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
+                _LOGGER.debug("Error during %s MQTT cleanup", self._label)
 
         # Close PeerConnection
         if self._pc is not None:
             try:
                 await self._pc.close()
-            except Exception:
-                _LOGGER.debug(
-                    "Error closing %s PeerConnection",
-                    self._label,
-                    exc_info=True,
-                )
+            except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
+                _LOGGER.debug("Error closing %s PeerConnection", self._label)
 
         _LOGGER.debug("%s session stopped", self._label)

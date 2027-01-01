@@ -159,7 +159,7 @@ async def async_capture_snapshot(
         return None
 
     live = coordinator.live_stream
-    if live.active:
+    if live.active or live.persistent:
         image = None
         with live.open(fresh=True) as viewer:
             # Skips the first pictures of a new stream, like SnapshotSession
@@ -177,6 +177,10 @@ async def async_capture_snapshot(
         if image is not None:
             _LOGGER.debug("Snapshot taken from the live view")
             return image
+        if live.persistent:
+            # A late keyframe or wake must not cause us to tear down an
+            # active clip or block forever behind an always-on camera lock.
+            return None
         # No await before taking the lock: a viewer that reconnects must queue
         # behind this snapshot
         live.stop()
@@ -192,7 +196,7 @@ async def _async_capture_from_stream(
     # Same flow as the official app's live view: always send the CRC32 wake before an offer,
     # and use fresh WebRTC config because auth tokens expire.
     if not await coordinator.async_wake_camera(force=True):
-        _LOGGER.warning("Camera did not confirm wake, trying snapshot anyway")
+        _LOGGER.debug("Camera did not confirm wake, trying snapshot anyway")
     await coordinator.async_prepare_webrtc_config()
 
     frame = None
@@ -201,7 +205,7 @@ async def _async_capture_from_stream(
         session = SnapshotSession(coordinator, use_relays)
         try:
             if not await session.async_start():
-                _LOGGER.warning("Snapshot: could not open a stream to the camera")
+                _LOGGER.debug("Snapshot: could not open a stream to the camera")
                 return None
             frame = await session.async_wait_frame()
         finally:

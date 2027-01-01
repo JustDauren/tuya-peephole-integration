@@ -5,6 +5,7 @@ Custom Home Assistant integration for battery-powered Wi-Fi peephole cameras bas
 ## Features
 
 - **Live Video** — watch the camera in any browser; opening the view wakes it
+- **Pre-roll clips** — save video from before and after an automation trigger
 - **Motion Detection** — Real-time motion alerts via MQTT push (no polling)
 - **Snapshot** — On-demand image: a button wakes the camera, grabs one frame from its WebRTC stream and shows it in an `image` entity (no automatic captures, to save battery)
 - **Battery level** — as last reported by the camera
@@ -48,6 +49,26 @@ Copy `custom_components/tuya_peephole/` to your HA `config/custom_components/` d
 **Settings** > **Devices & Services** > **Tuya Peephole Camera** > **Configure**:
 
 - **Open the video stream on motion** (off by default) — when the camera detects motion it is already awake, so the integration connects right away and keeps the stream open for up to a minute. Live view and snapshots taken in that time start sooner. Uses more battery on every motion event.
+- **Keep the stream open continuously** (`standby_stream`, off by default) — use continuous power. The integration wakes and reconnects the camera even without viewers. After repeated failures, retries back off from 5 seconds to 5 minutes. Standby keeps only encoded video. Opening a viewer or taking a snapshot starts decoding at the next key frame.
+- **Pre-roll buffer** (`preroll_seconds`, default 15, range 0–60) — retain recent encoded video while connected. Zero disables history. The buffer keeps the complete group of pictures spanning the cutoff, up to 48 MiB or 8,192 pictures. It clears on disconnect.
+
+### Record a clip from an automation
+
+Enable standby to capture the seconds before an external sensor fires. Use this action in the sensor's automation. Choose an absolute path in a directory Home Assistant allows, for example an allowed media directory. With multiple entries, select the camera in the action editor or include its `config_entry_id` in `data`.
+
+```yaml
+action: tuya_peephole.record_clip
+data:
+  filename: "/media/peephole/{{ now().strftime('%Y%m%d-%H%M%S-%f') }}.mp4"
+  duration: 20
+  lookback: 10
+```
+
+The action returns immediately. `lookback` (0–60 seconds, default 10) starts at the key frame at or before the requested time, or the earliest one available. Actual history can be longer by part of a group of pictures. `duration` (1–300 seconds, default 20) runs from the call. Without recent usable history the camera gets 60 seconds to deliver a complete key frame, then the duration starts. Another trigger during recording extends the same file, up to 300 seconds **including** history.
+
+Clips are video-only MP4s. The camera's PCMU audio would require transcoding for browser playback. A reconnect can freeze the picture until a key frame with matching video parameters arrives. The integration creates missing folders and publishes the finished file without overwriting anything. The destination filesystem must support hard links.
+
+Listen for `tuya_peephole_recording_saved` with `path`, total `duration`, actual `lookback`, `size` in bytes, `cold` and `delay` (seconds to the first recorded picture on a cold start, zero otherwise). Background failures fire `tuya_peephole_recording_failed` with `path` and `reason`. The camera attributes `standby_stream`, `video_arriving`, `last_video_packet` (UTC), `reconnects` and `last_session_seconds` show stream health.
 
 ## Entities
 
@@ -63,7 +84,7 @@ Upgrading from an earlier version removes the entities this version no longer pr
 
 ### Live video
 
-The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more; until then the view says "Waking camera...". Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which closes 5 seconds after the last one leaves. To start sooner after motion, see [Options](#options).
+The camera sleeps most of the time to save battery. Opening the live view wakes it, so the first picture takes a few seconds or more; until then the view says "Waking camera...". Still pictures, such as the ones a dashboard card refreshes every 10 seconds, never wake it: they show the last snapshot. All viewers share one connection, which normally closes 5 seconds after the last one leaves. Standby and active recordings keep it open. To start sooner after motion, see [Options](#options).
 
 - **Every 2 minutes** the camera goes to sleep by itself, even while you watch. It is woken again for as long as the view is open; the picture stands still for about 10 to 20 seconds meanwhile.
 - **Battery:** the camera stays in use for as long as the view is open. A card with `camera_view: live` wakes it whenever its dashboard is open, so avoid that on a wall tablet. The default card only wakes it when you click it.

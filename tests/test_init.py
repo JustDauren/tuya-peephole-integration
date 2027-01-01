@@ -16,9 +16,6 @@ import pytest
 
 from custom_components.tuya_peephole.const import (
     CONF_DEVICE_ID,
-    CONF_EMAIL,
-    CONF_PASSWORD,
-    CONF_REGION,
     DOMAIN,
     TOKEN_REFRESH_HOURS,
 )
@@ -61,6 +58,7 @@ class TestAsyncSetupEntry:
         mock_api = MagicMock()
         mock_api.async_login = AsyncMock(return_value={"sid": "test_sid"})
         mock_coord = _make_mock_coordinator()
+        mock_config_entry.options = {"standby_stream": True, "preroll_seconds": 0}
 
         mock_unsub = MagicMock()
 
@@ -90,6 +88,7 @@ class TestAsyncSetupEntry:
         assert mock_hass.data[DOMAIN][mock_config_entry.entry_id] is mock_coord
         mock_api.async_login.assert_awaited_once()
         mock_coord.async_config_entry_first_refresh.assert_awaited_once()
+        mock_coord.live_stream.configure.assert_called_once_with(True, 0)
 
     @pytest.mark.asyncio
     async def test_setup_entry_registers_token_refresh(
@@ -192,9 +191,9 @@ class TestAsyncSetupEntry:
                 "custom_components.tuya_peephole.TuyaSmartAPI",
                 return_value=mock_api,
             ),
+            pytest.raises(ConfigEntryAuthFailed),
         ):
-            with pytest.raises(ConfigEntryAuthFailed):
-                await setup_entry(mock_hass, mock_config_entry)
+            await setup_entry(mock_hass, mock_config_entry)
 
     @pytest.mark.asyncio
     async def test_setup_entry_not_ready(
@@ -219,9 +218,9 @@ class TestAsyncSetupEntry:
                 "custom_components.tuya_peephole.TuyaSmartAPI",
                 return_value=mock_api,
             ),
+            pytest.raises(ConfigEntryNotReady),
         ):
-            with pytest.raises(ConfigEntryNotReady):
-                await setup_entry(mock_hass, mock_config_entry)
+            await setup_entry(mock_hass, mock_config_entry)
 
 
 class TestAsyncUnloadEntry:

@@ -48,6 +48,19 @@ class TuyaPeepholeCamera(TuyaPeepholeEntity, Camera):
         """Return True while the live stream is open."""
         return self.coordinator.live_stream.active
 
+    @property
+    def extra_state_attributes(self) -> dict[str, bool | int | float | str | None]:
+        """Expose stream health without any signaling or connection data."""
+        live = self.coordinator.live_stream
+        last = live.last_video_packet
+        return {
+            "standby_stream": live.standby,
+            "video_arriving": live.video_arriving,
+            "last_video_packet": last.isoformat() if last is not None else None,
+            "reconnects": live.reconnects,
+            "last_session_seconds": live.last_session_seconds,
+        }
+
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:

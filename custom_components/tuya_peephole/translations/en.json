@@ -44,12 +44,45 @@
       "init": {
         "title": "Options",
         "data": {
-          "stream_on_motion": "Open the video stream on motion"
+          "stream_on_motion": "Open the video stream on motion",
+          "standby_stream": "Keep the stream open continuously",
+          "preroll_seconds": "Pre-roll buffer (seconds)"
         },
         "data_description": {
-          "stream_on_motion": "Live view and snapshots start sooner after motion. Uses more battery: the stream stays open for up to a minute after each motion event."
+          "stream_on_motion": "Live view and snapshots start sooner after motion. Uses more battery: the stream stays open for up to a minute after each motion event.",
+          "standby_stream": "Keep the camera awake and reconnect when it sleeps. Use continuous power to avoid draining the battery.",
+          "preroll_seconds": "Keep recent video in memory while streaming to include in clips. Set to 0 to disable pre-roll."
         }
       }
+    }
+  },
+  "services": {
+    "record_clip": {
+      "name": "Record clip",
+      "description": "Save a video-only MP4 in the background. Another call extends the current clip using its original filename, up to 300 seconds total.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Camera",
+          "description": "Select a camera if more than one Tuya Peephole Camera entry is loaded."
+        },
+        "filename": {
+          "name": "File path",
+          "description": "Use an absolute path ending in .mp4 in a directory allowed by Home Assistant. Existing files are never replaced."
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "Seconds to record after the call. When the camera is offline, recording starts at the first usable key frame."
+        },
+        "lookback": {
+          "name": "Lookback",
+          "description": "Seconds to include before the call, limited to buffered video. The clip starts on a key frame."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "select_camera": {
+      "message": "Select a loaded Tuya Peephole Camera using config_entry_id."
     }
   }
 }

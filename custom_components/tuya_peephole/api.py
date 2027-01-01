@@ -94,13 +94,10 @@ class TuyaSmartAPI:
         generation = self._login_generation
         try:
             return await self._request(path, data)
-        except TuyaSessionExpiredError as err:
+        except TuyaSessionExpiredError:
             if path in _LOGIN_PATHS:
                 raise
-            _LOGGER.info(
-                "Tuya session expired (%s), logging in again and retrying %s",
-                err, path,
-            )
+            _LOGGER.debug("Tuya session expired, logging in again")
             await self.async_login(stale_generation=generation)
             return await self._request(path, data)
 
@@ -238,10 +235,7 @@ class TuyaSmartAPI:
                     self.mqtt_url = result["domain"]["mobileMqttsUrl"]
                     self._login_generation += 1
 
-                    _LOGGER.debug(
-                        "Tuya login successful for %s (uid=%s, attempt=%d)",
-                        self._email, self.uid, attempt,
-                    )
+                    _LOGGER.debug("Tuya login successful (attempt=%d)", attempt)
                     return result
 
                 except TuyaAuthError:
@@ -293,7 +287,7 @@ class TuyaSmartAPI:
                 continue
             try:
                 dev_resp = await self._post(
-                    f"/api/home/devices",
+                    "/api/home/devices",
                     {"homeId": home_id},
                 )
                 result = dev_resp.get("result", [])

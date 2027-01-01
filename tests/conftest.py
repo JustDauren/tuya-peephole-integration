@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import sys
 import types
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import UTC, datetime
+from typing import ClassVar
+from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 import aiohttp
+import pytest
 
 # ---------------------------------------------------------------------------
 # Mock homeassistant module hierarchy before any integration imports.
@@ -32,7 +33,17 @@ class _HomeAssistantError(Exception):
     """Mock HomeAssistantError for testing."""
 
 
+class _ServiceValidationError(_HomeAssistantError):
+    """Mock translated errors raised by service handlers."""
+
+    def __init__(self, *, translation_domain: str, translation_key: str):
+        super().__init__(translation_key)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+
+
 _ha_exceptions.HomeAssistantError = _HomeAssistantError  # type: ignore[attr-defined]
+_ha_exceptions.ServiceValidationError = _ServiceValidationError  # type: ignore[attr-defined]
 _ha_exceptions.ConfigEntryAuthFailed = _ConfigEntryAuthFailed  # type: ignore[attr-defined]
 _ha_exceptions.ConfigEntryNotReady = _ConfigEntryNotReady  # type: ignore[attr-defined]
 
@@ -188,7 +199,7 @@ class _MockEventEntity:
     """Mock EventEntity recording triggered events."""
 
     _attr_device_class = None
-    _attr_event_types: list[str] = []
+    _attr_event_types: ClassVar[list[str]] = []
 
     def _trigger_event(self, event_type, event_attributes=None):
         self.last_event = (event_type, event_attributes)
@@ -285,7 +296,7 @@ class _MockConfigFlow:
 
     hass = None
     flow_id = "test_flow"
-    _progress: dict = {}
+    _progress: ClassVar[dict] = {}
 
     def __init_subclass__(cls, *, domain: str = "", **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -400,7 +411,6 @@ _paho_mqtt_client.CallbackAPIVersion = _MockCallbackAPIVersion  # type: ignore[a
 class _MockConnectFlags:
     """Mock ConnectFlags."""
 
-    pass
 
 
 _paho_mqtt_client.ConnectFlags = _MockConnectFlags  # type: ignore[attr-defined]
@@ -409,7 +419,6 @@ _paho_mqtt_client.ConnectFlags = _MockConnectFlags  # type: ignore[attr-defined]
 class _MockDisconnectFlags:
     """Mock DisconnectFlags."""
 
-    pass
 
 
 _paho_mqtt_client.DisconnectFlags = _MockDisconnectFlags  # type: ignore[attr-defined]
@@ -438,7 +447,6 @@ _paho_mqtt_client.ReasonCode = _MockReasonCode  # type: ignore[attr-defined]
 class _MockProperties:
     """Mock Properties."""
 
-    pass
 
 
 _paho_mqtt_client.Properties = _MockProperties  # type: ignore[attr-defined]
@@ -514,10 +522,8 @@ sys.modules["paho.mqtt.client"] = _paho_mqtt_client
 _ha_util = types.ModuleType("homeassistant.util")
 _ha_util_dt = types.ModuleType("homeassistant.util.dt")
 
-from datetime import datetime, timezone  # noqa: E402
-
-_ha_util_dt.now = MagicMock(side_effect=lambda: datetime.now(tz=timezone.utc))  # type: ignore[attr-defined]
-_ha_util_dt.utc_from_timestamp = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc)  # type: ignore[attr-defined]
+_ha_util_dt.now = MagicMock(side_effect=lambda: datetime.now(tz=UTC))  # type: ignore[attr-defined]
+_ha_util_dt.utc_from_timestamp = lambda ts: datetime.fromtimestamp(ts, tz=UTC)  # type: ignore[attr-defined]
 _ha_util.dt = _ha_util_dt  # type: ignore[attr-defined]
 sys.modules["homeassistant.util"] = _ha_util
 sys.modules["homeassistant.util.dt"] = _ha_util_dt
@@ -821,7 +827,7 @@ def mock_session():
 @pytest.fixture
 def aiohttp_client_session():
     """Create a real aiohttp.ClientSession for mocking."""
-    return None
+    return
 
 
 @pytest.fixture
@@ -1019,6 +1025,11 @@ def mock_hass_with_loop():
         # Python 3.14+: get_event_loop() no longer creates a loop implicitly
         hass.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(hass.loop)
+    # Tests that run background tasks supply their own scheduler. Close
+    # coroutines handed to the inert mock (e.g. config prefetch on wake).
+    hass.async_create_background_task.side_effect = (
+        lambda coro, name: coro.close() or MagicMock()
+    )
     hass.async_add_executor_job = AsyncMock(
         side_effect=lambda fn, *args: fn(*args)
     )
@@ -1047,6 +1058,7 @@ def mock_coordinator(mock_hass_with_loop, mock_mqtt_client):
     coordinator.async_prepare_webrtc_config = AsyncMock()
     coordinator.camera_lock = asyncio.Lock()
     coordinator.live_stream.active = False
+    coordinator.live_stream.persistent = False
     coordinator.live_stream.last_jpeg = None
     coordinator.async_fetch_events = AsyncMock(return_value=[])
     coordinator.async_teardown = AsyncMock()

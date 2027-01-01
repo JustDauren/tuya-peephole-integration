@@ -4,7 +4,7 @@ Requirements covered: CTRL-02 (snapshot), CONF-03 (reauth)
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 

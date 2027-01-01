@@ -149,11 +149,6 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         mqtt_password = mqtt_config["password"]
         broker = self.api.mqtt_url
 
-        _LOGGER.debug(
-            "MQTT config: broker=%s, msid=%s..., client_id=web_%s...",
-            broker, msid[:10], msid[:10],
-        )
-
         self.mqtt_client = TuyaMQTTClient(self.hass)
         self.mqtt_client.set_message_callback(self._handle_mqtt_message)
         self.mqtt_client.set_on_connected_callback(self._handle_mqtt_connected)
@@ -171,7 +166,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Store msid for WebRTC signaling topic construction
         self._msid = msid
-        _LOGGER.info("MQTT connected to %s, subscribing to topics", broker)
+        _LOGGER.debug("MQTT connected, subscribing to topics")
 
         # Subscribe to device messages
         self.mqtt_client.subscribe(
@@ -180,7 +175,6 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_setup(self) -> None:
         """Called by DataUpdateCoordinator — MQTT is already connected."""
-        pass
 
     def _build_state_dict(self) -> dict[str, Any]:
         """Build the state dict pushed to all listening entities.
@@ -222,23 +216,15 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         NOTE: This may be called from the event loop (AsyncioHelper)
         or from a paho thread. Use call_soon_threadsafe for safety.
         """
-        _LOGGER.debug(
-            "Processing MQTT: topic=%s awake=%s motion=%s raw=%s",
-            message.topic,
-            message.is_wireless_awake,
-            message.is_motion,
-            message.raw[:100].decode("utf-8", errors="replace") if message.raw else "",
-        )
-
         if message.is_sleep_signal:
             if self._camera_state != CameraState.SLEEPING:
-                _LOGGER.info("Camera reports going to sleep")
+                _LOGGER.debug("Camera reports going to sleep")
             self._camera_state = CameraState.SLEEPING
             self._awake_event.clear()
             self._sleep_event.set()
         elif message.is_wireless_awake:
             if self._camera_state != CameraState.AWAKE:
-                _LOGGER.info("Camera wake confirmed via MQTT")
+                _LOGGER.debug("Camera wake confirmed via MQTT")
                 self._prefetch_webrtc_config()
             self._camera_state = CameraState.AWAKE
             self._awake_event.set()
@@ -295,7 +281,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self.api.async_get_webrtc_config(self.device_id)
         except Exception:  # noqa: BLE001 - the stream fetches it again
-            _LOGGER.debug("Could not fetch WebRTC config early", exc_info=True)
+            _LOGGER.debug("Could not fetch WebRTC config early")
             return False
         return True
 
@@ -361,7 +347,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return True
 
         if self.mqtt_client is None or not self.mqtt_client.is_connected:
-            _LOGGER.warning("Cannot wake camera: MQTT not connected")
+            _LOGGER.debug("Cannot wake camera: MQTT not connected")
             return False
 
         if self._camera_state == CameraState.AWAKE:
@@ -449,7 +435,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._publish_wake()
 
         if not result:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Camera wake timed out after %ds", WAKE_TIMEOUT
             )
         return result
@@ -459,9 +445,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         crc = zlib.crc32(self.local_key.encode()) & 0xFFFFFFFF
         wake_topic = f"m/w/{self.device_id}"
         self.mqtt_client.publish(wake_topic, struct.pack(">I", crc), qos=1)
-        _LOGGER.debug(
-            "Wake packet sent: CRC32=%#010x to %s", crc, wake_topic
-        )
+        _LOGGER.debug("Wake packet sent")
 
     async def async_capture_snapshot(self) -> bytes | None:
         """Grab a fresh JPEG from the camera's live stream and keep it.
@@ -510,7 +494,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         self._camera_state = CameraState.SLEEPING
         self.api.invalidate_cache()
-        _LOGGER.warning(
+        _LOGGER.debug(
             "MQTT disconnected, camera state reset to SLEEPING"
         )
         self.async_set_updated_data(self._build_state_dict())
@@ -548,21 +532,22 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if old_client is not None:
                 try:
                     await old_client.async_disconnect()
-                except Exception:
-                    _LOGGER.debug("Error discarding old MQTT client", exc_info=True)
+                except Exception:  # noqa: BLE001 - keep retrying
+                    _LOGGER.debug("Error discarding old MQTT client")
 
             self.api.invalidate_cache()
             try:
                 await self.async_connect_mqtt()
-            except Exception as err:  # noqa: BLE001 - keep retrying
+            except Exception:  # noqa: BLE001 - keep retrying
                 delay = min(delay * 2, MQTT_RECONNECT_MAX_DELAY)
-                _LOGGER.warning(
-                    "MQTT reconnect attempt %d failed: %s; retrying in %ds",
-                    attempt, err, delay,
+                _LOGGER.debug(
+                    "MQTT reconnect attempt %d failed, retrying in %ds",
+                    attempt, delay,
                 )
                 continue
 
-            _LOGGER.info("MQTT reconnected after %d attempt(s)", attempt)
+            _LOGGER.debug("MQTT reconnected after %d attempt(s)", attempt)
+            self.live_stream.mqtt_reconnected()
             self.async_set_updated_data(self._build_state_dict())
             return
 

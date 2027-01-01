@@ -14,7 +14,6 @@ from collections.abc import Callable
 from typing import Any
 
 import paho.mqtt.client as mqtt
-
 from homeassistant.core import HomeAssistant
 
 from .const import MQTT_CONNECT_TIMEOUT, MQTT_KEEPALIVE
@@ -152,7 +151,7 @@ class TuyaMQTTClient:
             if self._on_connected_callback is not None:
                 self._on_connected_callback()
         else:
-            _LOGGER.error("MQTT connection failed: reason_code=%s", reason_code)
+            _LOGGER.debug("MQTT connection failed: reason_code=%s", reason_code)
 
     def _on_disconnect(
         self,
@@ -168,7 +167,7 @@ class TuyaMQTTClient:
         We clear the connected event and notify the coordinator.
         """
         self._connected.clear()
-        _LOGGER.warning("MQTT disconnected: reason_code=%s", reason_code)
+        _LOGGER.debug("MQTT disconnected: reason_code=%s", reason_code)
         if self._on_disconnected_callback is not None:
             self._on_disconnected_callback()
 
@@ -181,12 +180,6 @@ class TuyaMQTTClient:
         it to the registered message callback.
         """
         parsed = TuyaMQTTMessage.parse(msg.topic, msg.payload)
-        # Log raw payload for debugging (first 200 chars)
-        raw_preview = msg.payload[:200].decode("utf-8", errors="replace")
-        _LOGGER.debug(
-            "MQTT message on %s (len=%d): %s",
-            msg.topic, len(msg.payload), raw_preview,
-        )
         if self._message_callback is not None:
             self._message_callback(parsed)
 
@@ -303,7 +296,7 @@ class TuyaMQTTClient:
             qos: Quality of Service level (0, 1, or 2).
         """
         self._client.subscribe(topic, qos)
-        _LOGGER.debug("MQTT subscribed to %s (qos=%d)", topic, qos)
+        _LOGGER.debug("MQTT subscribed (qos=%d)", qos)
 
     def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
         """Publish a message to an MQTT topic.
@@ -314,7 +307,7 @@ class TuyaMQTTClient:
             qos: Quality of Service level (0, 1, or 2).
         """
         self._client.publish(topic, payload, qos)
-        _LOGGER.debug("MQTT published to %s (len=%d, qos=%d)", topic, len(payload), qos)
+        _LOGGER.debug("MQTT published (len=%d, qos=%d)", len(payload), qos)
 
     def unsubscribe(self, topic: str) -> None:
         """Unsubscribe from an MQTT topic.
@@ -328,13 +321,12 @@ class TuyaMQTTClient:
         """
         if self._topic_callbacks.get(topic):
             _LOGGER.debug(
-                "MQTT unsubscribe from %s skipped: %d callback(s) still active",
-                topic,
+                "MQTT unsubscribe skipped: %d callback(s) still active",
                 len(self._topic_callbacks[topic]),
             )
             return
         self._client.unsubscribe(topic)
-        _LOGGER.debug("MQTT unsubscribed from %s", topic)
+        _LOGGER.debug("MQTT unsubscribed")
 
     def message_callback_add(
         self, topic: str, callback: Callable[..., None]
@@ -356,10 +348,8 @@ class TuyaMQTTClient:
                 for cb in list(self._topic_callbacks.get(topic, [])):
                     try:
                         cb(client, userdata, msg)
-                    except Exception:
-                        _LOGGER.exception(
-                            "Error in MQTT callback for %s", topic
-                        )
+                    except Exception as err:  # noqa: BLE001 - isolate callbacks
+                        _LOGGER.debug("MQTT callback failed (%s)", type(err).__name__)
 
             self._client.message_callback_add(topic, _dispatch)
         callbacks.append(callback)

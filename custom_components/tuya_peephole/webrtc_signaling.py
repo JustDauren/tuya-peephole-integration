@@ -145,11 +145,7 @@ def parse_protocol_302_message(
 
     header = data.get("header", {})
     if header.get("sessionid") != expected_session_id:
-        _LOGGER.debug(
-            "Ignoring protocol 302 message for session %s (expected %s)",
-            header.get("sessionid"),
-            expected_session_id,
-        )
+        _LOGGER.debug("Ignoring protocol 302 message for another session")
         return None
 
     msg_type = header.get("type", "")

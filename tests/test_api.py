@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 
 # These imports will fail until api.py is created (TDD RED)
 from custom_components.tuya_peephole.api import TuyaSmartAPI
-from custom_components.tuya_peephole.const import API_TIMEOUT, MQTT_WEBRTC_CACHE_TTL
+from custom_components.tuya_peephole.const import MQTT_WEBRTC_CACHE_TTL
 from custom_components.tuya_peephole.exceptions import TuyaApiError, TuyaAuthError
 
 

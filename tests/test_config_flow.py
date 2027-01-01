@@ -13,6 +13,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 
 from custom_components.tuya_peephole.const import (
     CONF_DEVICE_ID,
@@ -20,8 +21,6 @@ from custom_components.tuya_peephole.const import (
     CONF_PASSWORD,
     CONF_REGION,
     DOMAIN,
-    REGIONS,
-    REGION_NAMES,
 )
 from custom_components.tuya_peephole.exceptions import TuyaApiError, TuyaAuthError
 
@@ -272,11 +271,32 @@ class TestOptionsFlow:
 
         form = await flow.async_step_init()
         assert form["step_id"] == "init"
-        assert form["data_schema"]({}) == {"stream_on_motion": True}
+        assert form["data_schema"]({}) == {
+            "stream_on_motion": True,
+            "standby_stream": False,
+            "preroll_seconds": 15,
+        }
 
-        result = await flow.async_step_init({"stream_on_motion": False})
+        updated = {
+            "stream_on_motion": False,
+            "standby_stream": True,
+            "preroll_seconds": 60,
+        }
+        result = await flow.async_step_init(form["data_schema"](updated))
         assert result["type"] == "create_entry"
-        assert result["data"] == {"stream_on_motion": False}
+        assert result["data"] == updated
+
+    @pytest.mark.asyncio
+    async def test_preroll_range_and_current_options(self) -> None:
+        entry = MagicMock(options={"standby_stream": True, "preroll_seconds": 0})
+        flow = _get_config_flow_class().async_get_options_flow(entry)
+        schema = (await flow.async_step_init())["data_schema"]
+        assert schema({}) == {"stream_on_motion": False, **entry.options}
+        for invalid in (-1, 61, 1.5):
+            with pytest.raises(vol.Invalid):
+                schema({"preroll_seconds": invalid})
+        with pytest.raises(vol.Invalid):
+            schema({"standby_stream": "yes"})
 
     @pytest.mark.asyncio
     async def test_change_applies_without_reload(self) -> None:
@@ -287,3 +307,8 @@ class TestOptionsFlow:
         entry = MagicMock(entry_id="id", options={"stream_on_motion": True})
         await _async_options_updated(hass, entry)
         assert coordinator.stream_on_motion is True
+        coordinator.live_stream.configure.assert_called_once_with(False, 15)
+        entry.options = {"standby_stream": True, "preroll_seconds": 30}
+        await _async_options_updated(hass, entry)
+        assert coordinator.stream_on_motion is False
+        coordinator.live_stream.configure.assert_called_with(True, 30)

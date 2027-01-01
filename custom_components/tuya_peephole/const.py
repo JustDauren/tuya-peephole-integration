@@ -30,6 +30,14 @@ REGION_NAMES: dict[str, str] = {
 
 # Options
 CONF_STREAM_ON_MOTION = "stream_on_motion"
+CONF_STANDBY_STREAM = "standby_stream"
+CONF_PREROLL_SECONDS = "preroll_seconds"
+DEFAULT_PREROLL_SECONDS = 15
+
+# Clip recording
+SERVICE_RECORD_CLIP = "record_clip"
+EVENT_RECORDING_SAVED = f"{DOMAIN}_recording_saved"
+EVENT_RECORDING_FAILED = f"{DOMAIN}_recording_failed"
 
 # API settings
 API_TIMEOUT = 15  # seconds per HTTP request

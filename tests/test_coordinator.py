@@ -85,7 +85,6 @@ class TestCoordinatorWake:
         self, mock_hass_with_loop
     ) -> None:
         """[MQTT-02] Wake publishes CRC32 of local_key as big-endian 4 bytes to m/w/{device_id}."""
-        from custom_components.tuya_peephole.models import CameraState
 
         coordinator = _make_coordinator(
             mock_hass_with_loop, local_key="testkey123"
@@ -211,7 +210,6 @@ class TestCoordinatorWake:
         self, mock_hass_with_loop
     ) -> None:
         """[MQTT-02] Second wake within cooldown returns without publishing again."""
-        from custom_components.tuya_peephole.models import CameraState
 
         coordinator = _make_coordinator(mock_hass_with_loop)
         mock_mqtt = _make_mock_mqtt_client()
@@ -236,7 +234,7 @@ class TestCoordinatorWake:
         mock_mqtt.publish.reset_mock()
 
         # Second wake during cooldown
-        result = await coordinator.async_wake_camera()
+        await coordinator.async_wake_camera()
 
         # Should not publish again
         mock_mqtt.publish.assert_not_called()
@@ -300,8 +298,8 @@ class TestCoordinatorMotion:
         self, mock_hass_with_loop
     ) -> None:
         """Motion event schedules auto-clear via async_call_later."""
-        from custom_components.tuya_peephole.models import TuyaMQTTMessage
         from custom_components.tuya_peephole.const import MOTION_CLEAR_TIMEOUT
+        from custom_components.tuya_peephole.models import TuyaMQTTMessage
 
         coordinator = _make_coordinator(mock_hass_with_loop)
 

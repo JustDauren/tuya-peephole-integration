@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.tuya_peephole.live_session import LiveSession
 from custom_components.tuya_peephole.webrtc_session import (
     JITTER_HOLE_TIMEOUT,
     make_hole_skipping_jitter_buffer,
@@ -123,12 +124,12 @@ def _packetize_nal(nal: bytes) -> list[bytes]:
     return out
 
 
-def _camera_packets(same_ts_first_gop: bool = True) -> list:
+def _camera_packets(same_ts_first_gop: bool = True, repeat: int = 1) -> list:
     """RTP packets for the fixture. Like the camera's opening burst, the
     whole first GOP can share one RTP timestamp."""
     units = split_hevc_access_units(FIXTURE.read_bytes())
     packets, seq, ts = [], 57358, 3182752342
-    for index, unit in enumerate(units):
+    for index, unit in enumerate(units * repeat):
         if index and not (same_ts_first_gop and index < 6):
             ts += 9000
         payloads = [p for nal in split_annexb(unit) for p in _packetize_nal(nal)]
@@ -414,10 +415,8 @@ def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _receive(packets: list) -> int:
-    """Feed packets to aiortc's real RTCRtpReceiver; returns how many pictures
-    come out of its track. Unlike the helpers above this includes whatever the
-    receiver does between the jitter buffer and the decoder."""
+def _video_receiver():
+    """Real aiortc receiver with a local video track and no network."""
     transport = MagicMock(state="connected", _send_rtp=AsyncMock())
     receiver = rtcrtpreceiver.RTCRtpReceiver("video", transport)
     receiver._track = rtcrtpreceiver.RemoteStreamTrack(kind="video")
@@ -426,6 +425,14 @@ async def _receive(packets: list) -> int:
     codec = rtcrtpreceiver.RTCRtpCodecParameters(
         mimeType="video/H264", clockRate=90000, payloadType=99
     )
+    return receiver, rtcrtpreceiver.RTCRtpReceiveParameters(codecs=[codec])
+
+
+async def _receive(packets: list) -> int:
+    """Feed packets to aiortc's real RTCRtpReceiver; returns how many pictures
+    come out of its track. Unlike the helpers above this includes whatever the
+    receiver does between the jitter buffer and the decoder."""
+    receiver, parameters = _video_receiver()
     pictures = 0
 
     async def read() -> None:
@@ -434,7 +441,7 @@ async def _receive(packets: list) -> int:
             await receiver._track.recv()
             pictures += 1
 
-    await receiver.receive(rtcrtpreceiver.RTCRtpReceiveParameters(codecs=[codec]))
+    await receiver.receive(parameters)
     reader = asyncio.ensure_future(read())
     try:
         for packet in packets:
@@ -456,6 +463,71 @@ async def test_receiver_delivers_every_picture(same_ts_first_gop: bool) -> None:
     """aiortc 1.18 drops all frames before the first keyframe, and did not
     recognize the camera's: packets arrived but never a picture."""
     assert await _receive(_camera_packets(same_ts_first_gop)) == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patched")
+@pytest.mark.parametrize("watch", [False, True])
+async def test_standby_receiver_decodes_only_for_viewers(monkeypatch, watch) -> None:
+    """Join midway through a GOP, leave after one picture, keep the same peer."""
+    receiver, parameters = _video_receiver()
+    units, decoded = [], []
+    coordinator = SimpleNamespace(live_stream=SimpleNamespace(on_unit=units.append))
+    session = LiveSession(coordinator)
+    session._setup_video_receiver(receiver)
+    factory = MagicMock(wraps=rtcrtpreceiver.get_decoder)
+    monkeypatch.setattr(rtcrtpreceiver, "get_decoder", factory)
+    original = h264.H264Decoder.decode
+
+    def decode(self, frame):
+        decoded.append(frame.data)
+        return original(self, frame)
+
+    monkeypatch.setattr(h264.H264Decoder, "decode", decode)
+    await receiver.receive(parameters)
+    worker = receiver._RTCRtpReceiver__decoder_thread
+    try:
+        if watch:
+            await session._async_on_video_track(receiver._track)
+        for packet in _camera_packets(repeat=2):
+            packet.ssrc = 7
+            await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+            if not packet.marker:
+                continue
+            if watch and len(units) == 2:
+                session.decoding = True
+            if watch and len(units) == 7:
+                frame = await session.async_next_frame(timeout=2)
+                assert (frame.width, frame.height) == (160, 120)
+                assert not frame.is_corrupt
+                session.decoding = False
+        # Two more keyframes arrived after the viewer left. Neither queue
+        # has any work waiting, even before the shutdown clears pending work.
+        assert len(units) == 24
+        assert session._tap._frames.empty()
+        assert receiver._track._queue.empty()
+        assert session.decoded == 0
+        assert worker.is_alive()
+    finally:
+        # Test both orders of the stop sentinel and media cleanup. aiortc
+        # joins its worker synchronously, so the sentinel must reach it.
+        if watch:
+            await asyncio.to_thread(receiver._handle_disconnect)
+            await asyncio.wait_for(session._reader_task, 2)
+            assert session.ended
+        await session._async_close_media()
+        await receiver.stop()
+    assert not worker.is_alive()
+    if watch:
+        factory.assert_called_once()
+        assert decoded == [units[6].data]
+        assert units[6].keyframe
+    else:
+        factory.assert_not_called()
+        # No track reader at all. The only item must be the stop sentinel.
+        with pytest.raises(rtcrtpreceiver.MediaStreamError):
+            await asyncio.wait_for(receiver._track.recv(), 2)
+    assert receiver._track._queue.empty()
 
 
 class TestKeyframeCheck:

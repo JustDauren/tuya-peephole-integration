@@ -18,9 +18,9 @@ class _FakeTrack:
 
     kind = "video"
 
-    def __init__(self, frames, end_exc=Exception("track ended")):
+    def __init__(self, frames, end_exc=None):
         self._frames = list(frames)
-        self._end_exc = end_exc
+        self._end_exc = end_exc or Exception("track ended")
 
     async def recv(self):
         if self._frames:
@@ -461,7 +461,6 @@ class TestCoordinatorSnapshot:
 
         async def failing_capture(_coord):
             await release.wait()
-            return None
 
         capture = AsyncMock(side_effect=failing_capture)
         with patch(
