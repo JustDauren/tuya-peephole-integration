@@ -30,6 +30,7 @@ class Clip:
         now: float,
         duration: int,
         history: list[AccessUnit],
+        resume_at_keyframe: bool = False,
     ) -> None:
         self._hass = hass
         self._filename = filename
@@ -37,7 +38,9 @@ class Clip:
         self._duration = duration
         self._history = history
         self._cold = not history
-        self._need_key = self._cold
+        # History that ends in a gap (reconnect, lost packet) continues
+        # only from the next keyframe.
+        self._need_key = self._cold or resume_at_keyframe
         self._finalizing = False
         self._first = history[0] if history else None
         self._end = now + duration
@@ -47,6 +50,8 @@ class Clip:
         self._bytes = 0
         self._changed = asyncio.Event()
         self._failure: str | None = None
+        self._live = 0  # pictures accepted since the call
+        self._restart = False
 
     def extend(self, now: float, duration: int) -> None:
         """Keep the original path and start, never shorten a recording."""
@@ -77,11 +82,21 @@ class Clip:
         # An MP4 track has just one codec configuration. Leave a gap if a
         # reconnect delivers a different one instead of corrupting the file.
         if unit.config != self._first.config or unit.codec != self._first.codec:
-            self._need_key = True
-            return
+            if self._live or not unit.keyframe or self._cold:
+                self._need_key = True
+                return
+            # All the file holds is history from before a reconnect, and the
+            # camera came back with another format, which one MP4 track
+            # cannot continue. Rather than save only the past, start the
+            # clip over from here, as if there had been no history.
+            self._restart = self._cold = True
+            self._history = []  # not yet written, or already in the file
+            self._first = unit
+            self._end = max(self._end, unit.time + self._duration)
         if self._need_key and not unit.keyframe:
             return
         self._need_key = False
+        self._live += 1
         self._bytes += len(unit.data)
         if self._bytes > MAX_PENDING_BYTES or len(self._pending) >= MAX_PENDING_UNITS:
             self.fail("Recording writer fell behind")
@@ -111,6 +126,10 @@ class Clip:
             await self._job(writer.write, self._history)
             self._history = []
         while not self._failure:
+            if self._restart:
+                self._restart = False
+                await self._job(writer.restart)
+                continue
             if self._pending:
                 batch, self._pending = self._pending, []
                 self._bytes = 0

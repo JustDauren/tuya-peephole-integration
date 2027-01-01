@@ -34,7 +34,9 @@ from .const import (
     CONF_REGION,
     CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    CONF_VIDEO_TRANSPORT,
     DEFAULT_PREROLL_SECONDS,
+    DEFAULT_VIDEO_TRANSPORT,
     DOMAIN,
     REGIONS,
     SERVICE_RECORD_CLIP,
@@ -213,6 +215,7 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     coordinator.live_stream.configure(
         entry.options.get(CONF_STANDBY_STREAM, False),
         entry.options.get(CONF_PREROLL_SECONDS, DEFAULT_PREROLL_SECONDS),
+        entry.options.get(CONF_VIDEO_TRANSPORT, DEFAULT_VIDEO_TRANSPORT),
     )
 
 

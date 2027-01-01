@@ -14,6 +14,9 @@ _MAX_PARAMETER_BYTES = 64 * 1024
 _MAX_BURST_BYTES = 8 * 1024 * 1024
 _MAX_UNITS = 8192  # bound Python object overhead even for tiny pictures
 _MAX_AGE = 300  # no clip can use an older keyframe, even with a stuck GOP
+# A pause this long between two GOPs (a reconnect, not just the wait for a
+# keyframe after a lost packet) separates them for good.
+_MAX_PAUSE = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,16 +158,32 @@ class Preroll:
             or self._count > _MAX_UNITS
             or now - self._gops[0][0].time >= _MAX_AGE
             or (len(self._gops) > 1 and self._gops[1][0].time <= now - self._seconds)
+            # Ended before a pause (reconnect, lost packet) longer than the ring
+            or (len(self._gops) > 1 and self._gops[0][-1].time < now - self._seconds)
         ):
             dropped = self._gops.popleft()
             self._count -= len(dropped)
             self._bytes -= sum(len(unit.data) for unit in dropped)
 
     def snapshot(self, since: float) -> list[AccessUnit]:
-        """Start at the last keyframe at or before since, or the oldest left."""
+        """Start at the last keyframe at or before since, or the oldest left.
+
+        The stream can pause between two GOPs. After a long pause (a
+        reconnect), a GOP that ended before since is left out: it would add
+        minutes-old pictures and a still as long as the pause. The newest
+        GOP is always kept: whether it is still current is for the caller
+        to judge.
+        """
+        gops = self._gops
         start = 0
-        for index, gop in enumerate(self._gops):
+        for index, gop in enumerate(gops):
             if gop[0].time > since:
                 break
             start = index
-        return [unit for i, gop in enumerate(self._gops) if i >= start for unit in gop]
+        if (
+            start + 1 < len(gops)
+            and gops[start][-1].time < since
+            and gops[start + 1][0].time - gops[start][-1].time > _MAX_PAUSE
+        ):
+            start += 1
+        return [unit for gop in list(gops)[start:] for unit in gop]

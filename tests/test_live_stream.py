@@ -25,8 +25,9 @@ class _FakeSession:
     connects = True
     preset: ClassVar[list[list[str]]] = []  # frames for each new session
 
-    def __init__(self, coordinator, use_relays=False):
+    def __init__(self, coordinator, use_relays=False, datachannel=False):
         self.use_relays = use_relays
+        self.datachannel = datachannel
         self.connected = False
         self.ended = False
         self.stopped = False

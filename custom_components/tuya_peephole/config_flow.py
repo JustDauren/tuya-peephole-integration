@@ -26,10 +26,13 @@ from .const import (
     CONF_REGION,
     CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    CONF_VIDEO_TRANSPORT,
     DEFAULT_PREROLL_SECONDS,
+    DEFAULT_VIDEO_TRANSPORT,
     DOMAIN,
     REGION_NAMES,
     REGIONS,
+    VIDEO_TRANSPORTS,
 )
 from .exceptions import TuyaApiError, TuyaAuthError
 
@@ -303,6 +306,12 @@ class TuyaPeepholeOptionsFlow(OptionsFlow):
                             CONF_PREROLL_SECONDS, DEFAULT_PREROLL_SECONDS
                         ),
                     ): vol.All(int, vol.Range(min=0, max=60)),
+                    vol.Required(
+                        CONF_VIDEO_TRANSPORT,
+                        default=options.get(
+                            CONF_VIDEO_TRANSPORT, DEFAULT_VIDEO_TRANSPORT
+                        ),
+                    ): vol.In(VIDEO_TRANSPORTS),
                 }
             ),
         )

@@ -32,6 +32,13 @@ REGION_NAMES: dict[str, str] = {
 CONF_STREAM_ON_MOTION = "stream_on_motion"
 CONF_STANDBY_STREAM = "standby_stream"
 CONF_PREROLL_SECONDS = "preroll_seconds"
+# How the video is asked for: over the video track, through the camera's
+# media data channel, or whichever of the two delivers ("auto"). The
+# track is the default: the data channel has not been seen working on a
+# peephole yet.
+CONF_VIDEO_TRANSPORT = "video_transport"
+VIDEO_TRANSPORTS = ("track", "auto", "data_channel")
+DEFAULT_VIDEO_TRANSPORT = VIDEO_TRANSPORTS[0]
 DEFAULT_PREROLL_SECONDS = 15
 
 # Clip recording

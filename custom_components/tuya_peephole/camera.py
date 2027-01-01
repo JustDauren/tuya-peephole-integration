@@ -59,6 +59,10 @@ class TuyaPeepholeCamera(TuyaPeepholeEntity, Camera):
             "last_video_packet": last.isoformat() if last is not None else None,
             "reconnects": live.reconnects,
             "last_session_seconds": live.last_session_seconds,
+            "last_result": live.last_result,
+            "video_transport": live.video_transport,
+            "camera_declares": live.camera_declares,
+            "keyframe_interval": live.keyframe_interval,
         }
 
     async def async_camera_image(

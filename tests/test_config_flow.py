@@ -275,12 +275,14 @@ class TestOptionsFlow:
             "stream_on_motion": True,
             "standby_stream": False,
             "preroll_seconds": 15,
+            "video_transport": "track",
         }
 
         updated = {
             "stream_on_motion": False,
             "standby_stream": True,
             "preroll_seconds": 60,
+            "video_transport": "data_channel",
         }
         result = await flow.async_step_init(form["data_schema"](updated))
         assert result["type"] == "create_entry"
@@ -291,7 +293,13 @@ class TestOptionsFlow:
         entry = MagicMock(options={"standby_stream": True, "preroll_seconds": 0})
         flow = _get_config_flow_class().async_get_options_flow(entry)
         schema = (await flow.async_step_init())["data_schema"]
-        assert schema({}) == {"stream_on_motion": False, **entry.options}
+        assert schema({}) == {
+            "stream_on_motion": False,
+            "video_transport": "track",
+            **entry.options,
+        }
+        with pytest.raises(vol.Invalid):
+            schema({"video_transport": "relay"})
         for invalid in (-1, 61, 1.5):
             with pytest.raises(vol.Invalid):
                 schema({"preroll_seconds": invalid})
@@ -307,8 +315,12 @@ class TestOptionsFlow:
         entry = MagicMock(entry_id="id", options={"stream_on_motion": True})
         await _async_options_updated(hass, entry)
         assert coordinator.stream_on_motion is True
-        coordinator.live_stream.configure.assert_called_once_with(False, 15)
-        entry.options = {"standby_stream": True, "preroll_seconds": 30}
+        coordinator.live_stream.configure.assert_called_once_with(False, 15, "track")
+        entry.options = {
+            "standby_stream": True,
+            "preroll_seconds": 30,
+            "video_transport": "track",
+        }
         await _async_options_updated(hass, entry)
         assert coordinator.stream_on_motion is False
-        coordinator.live_stream.configure.assert_called_with(True, 30)
+        coordinator.live_stream.configure.assert_called_with(True, 30, "track")

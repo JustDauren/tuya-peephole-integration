@@ -30,6 +30,35 @@ def is_clip_filename(value: str) -> bool:
     )
 
 
+def keyframe_is_whole(data: bytes, codec: str) -> bool:
+    """Return False if a keyframe's data was cut short.
+
+    Blocking: decodes one picture. A keyframe that lost its tail still
+    passes as a keyframe and decodes without an error; the decoder leaves
+    the missing rows empty, which shows as a green band (luma and chroma
+    all zero) until the next keyframe. A camera picture never has such
+    rows, so an empty last chroma row gives a cut keyframe away.
+    """
+    import av
+
+    try:
+        decoder = av.CodecContext.create(codec, "r")
+        frames = decoder.decode(av.Packet(data))
+        frames += decoder.decode(None)
+    except av.FFmpegError:
+        return False
+    if not frames:
+        return False
+    frame = frames[0]
+    if len(frame.planes) < 3 or frame.format.components[1].bits != 8:
+        return True  # not a layout this check understands
+    for plane in frame.planes[1:3]:
+        row = (plane.height - 1) * plane.line_size
+        if any(memoryview(plane)[row : row + plane.width]):
+            return True
+    return False
+
+
 class Mp4Writer:
     """One video-only recording. Run each operation serially in the executor."""
 
@@ -114,6 +143,18 @@ class Mp4Writer:
             packet.is_keyframe = unit.keyframe
             packet.stream = self._stream
             self._pending = packet
+
+    def restart(self) -> None:
+        """Throw away what was written and begin again with the next write."""
+        container, self._container = self._container, None
+        self._stream = self._pending = None
+        try:
+            if container is not None:
+                container.close()
+        finally:
+            if self._temp is not None:
+                self._temp.seek(0)
+                self._temp.truncate()
 
     def finish(self, end_time: float) -> int:
         """Finalize, publish and return the file size in bytes."""

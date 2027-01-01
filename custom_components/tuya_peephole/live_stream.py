@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Self
 
 from .const import (
+    DEFAULT_VIDEO_TRANSPORT,
     LIVE_ASLEEP_SILENCE_TIMEOUT,
     LIVE_ATTEMPTS,
     LIVE_FIRST_SILENCE_TIMEOUT,
@@ -19,9 +21,11 @@ from .const import (
 )
 from .live_session import LiveSession
 from .models import CameraState
+from .mp4 import keyframe_is_whole
 from .preroll import AccessUnit, Preroll
 from .recorder import Clip
 from .snapshot import frame_to_jpeg
+from .webrtc_session import CLOSE_REASON_BUSY, declared_text, declared_video
 
 if TYPE_CHECKING:
     from .coordinator import TuyaPeepholeCoordinator
@@ -30,8 +34,86 @@ _LOGGER = logging.getLogger(__name__)
 
 RETRY_MIN = 5
 RETRY_MAX = 300
+# With nobody waiting for a picture, a camera that stays silent is asked less
+# and less often: every attempt wakes it and costs a request to the cloud.
+RETRY_IDLE_MAX = 1800
+# A connection that gave video for less than this counts as the camera
+# hanging up early, and the next one waits (5 s, 10 s, ... RETRY_MAX).
+SHORT_SESSION = 30
+# An "awake" report this soon into a pause answers our own wake packets.
+WAKE_ECHO = 60
+# The camera refuses a call that comes too soon after the previous one ended
+# and takes calls again some 30-40 s later (measured by the author of this
+# integration on this kind of peephole). Nothing shortens this pause: a call
+# inside it is refused whoever is waiting.
+BUSY_DELAY = 40
+BUSY_DELAY_MAX = 160
+# "auto" leaves the way that last gave pictures (at first, the video track)
+# only after this many calls in a row without any, and comes back to it
+# after one such call the other way.
+WAY_FAILURES = 2
 VIDEO_FRESH = 3  # seconds since the last complete encoded picture
 WAKE_HEAD_START = 1  # continue the wake schedule alongside negotiation
+
+
+@dataclass(slots=True)
+class _Delivery:
+    """What one connection delivered, for the session report."""
+
+    began: float
+    first_packet: float | None = None
+    first_picture: float | None = None
+    codec: str = ""
+    pictures: int = 0
+    keyframes: int = 0
+    checked: int = 0
+    damaged: int = 0
+    last: float | None = None
+    last_key: float | None = None
+    key_gap: float = 0.0
+    gap: float = 0.0
+    grouped: int = 0  # pictures that arrived together with the one before
+    ended: str = ""
+
+    def add(self, unit: AccessUnit) -> None:
+        """Count one complete encoded picture."""
+        if self.first_picture is None:
+            self.first_picture = unit.time
+            self.codec = unit.codec
+        if self.last is not None:
+            self.gap = max(self.gap, unit.time - self.last)
+            if unit.time == self.last:
+                self.grouped += 1
+        self.last = unit.time
+        self.pictures += 1
+        if unit.keyframe:
+            if self.last_key is not None:
+                self.key_gap = max(self.key_gap, unit.time - self.last_key)
+            self.last_key = unit.time
+            self.keyframes += 1
+
+    def text(self) -> str:
+        """Timings and counts only."""
+        if self.first_packet is None:
+            found = "no video packet"
+        elif self.first_picture is None:
+            found = (
+                f"first packet after {self.first_packet - self.began:.1f} s, "
+                "no complete keyframe"
+            )
+        else:
+            found = (
+                f"first packet after {self.first_packet - self.began:.1f} s, "
+                f"first picture after {self.first_picture - self.began:.1f} s, "
+                f"{self.codec}, {self.pictures} pictures, "
+                f"{self.keyframes} keyframes"
+            )
+            if self.keyframes > 1:
+                found += f" at most {self.key_gap:.1f} s apart"
+            if self.checked:
+                found += f" ({self.damaged} of {self.checked} checked were cut short)"
+            found += f", longest pause {self.gap:.1f} s, {self.grouped} in groups"
+        return f"{found}; ended: {self.ended}" if self.ended else found
 
 
 class LiveViewer:
@@ -64,6 +146,9 @@ class LiveViewer:
         self._stream._release(self)
 
 
+_FIXED_WAYS = {"track": False, "data_channel": True}  # by option: data channel?
+
+
 class LiveStream:
     """Manage the lifetime of the camera independently of JPEG demand."""
 
@@ -93,6 +178,21 @@ class LiveStream:
         self.reconnects = 0
         self._reported_video = False
         self._last_report = 0.0
+        self._delivery: _Delivery | None = None
+        self._new_session = False
+        self._checking = False
+        self._waiting_since: float | None = None
+        self.last_result: str | None = None
+        self.keyframe_interval: float | None = None
+        self._video_seconds = 0.0  # how long the last connection gave pictures
+        self._busy = False  # the camera refused the last call as too early
+        self._transport = DEFAULT_VIDEO_TRANSPORT
+        self._use_channel = False  # what "auto" asks for next
+        self._home_channel = False  # the way "auto" prefers
+        self._way_failures = 0  # calls in a row without pictures, this way
+        self._reconnect = False  # end the connection to apply an option
+        self.video_transport: str | None = None  # what last delivered video
+        self.camera_declares: str | None = None
 
     @property
     def active(self) -> bool:
@@ -103,6 +203,15 @@ class LiveStream:
     def persistent(self) -> bool:
         """A snapshot must never take over a standby or recording session."""
         return self.standby or self._clip is not None
+
+    @property
+    def prefers_channel(self) -> bool:
+        """Video is set, or known, to come through the data channel.
+
+        A snapshot's own session receives the video track only, so such a
+        snapshot is taken from a short live view instead.
+        """
+        return _FIXED_WAYS.get(self._transport, self._home_channel)
 
     @property
     def video_arriving(self) -> bool:
@@ -117,9 +226,26 @@ class LiveStream:
         """Return the newest picture, or None while not decoding."""
         return self._jpeg
 
-    def configure(self, standby: bool, preroll_seconds: int) -> None:
+    def configure(
+        self,
+        standby: bool,
+        preroll_seconds: int,
+        transport: str = DEFAULT_VIDEO_TRANSPORT,
+    ) -> None:
         """Apply options in place, retaining live viewers and active clips."""
         self._ring.resize(preroll_seconds)
+        if transport != self._transport:
+            self._transport = transport
+            self._way_failures = 0
+            wanted = _FIXED_WAYS.get(transport)
+            session = self._session
+            if (
+                wanted is not None
+                and session is not None
+                and bool(getattr(session, "datachannel", False)) != wanted
+            ):
+                self._reconnect = True  # the open connection asks the other way
+            self._retry_now.set()  # and a pause need not run its course
         if self.standby == standby or self._shutdown:
             return
         self.standby = standby
@@ -138,11 +264,23 @@ class LiveStream:
     def on_packet(self) -> None:
         """Timestamp RTP arrival even while waiting for a complete keyframe."""
         self.last_video_packet = datetime.now(UTC)
+        delivery = self._delivery
+        if delivery is not None and delivery.first_packet is None:
+            delivery.first_packet = asyncio.get_running_loop().time()
 
     def on_unit(self, unit: AccessUnit) -> None:
         """Fan out encoded video from the receiver on the event loop."""
         if self._session is None:
             return  # late packet during hang-up
+        if self._new_session:
+            if not unit.keyframe:
+                return  # must not continue the last connection's pictures
+            self._new_session = False
+        delivery = self._delivery
+        if delivery is not None:
+            delivery.add(unit)
+            if unit.keyframe and not self._checking:
+                self._check_keyframe(unit, delivery)
         self._last_video = unit.time
         self._ring.append(unit)
         if self._clip is not None:
@@ -157,6 +295,44 @@ class LiveStream:
             self._last_report = now
             self._coordinator.async_update_listeners()
 
+    def _check_keyframe(self, unit: AccessUnit, delivery: _Delivery) -> None:
+        """Count keyframes that lost their tail (one check at a time)."""
+
+        async def check() -> None:
+            try:
+                whole = await self._coordinator.hass.async_add_executor_job(
+                    keyframe_is_whole, unit.data, unit.codec
+                )
+            except Exception:  # noqa: BLE001 - only a statistic
+                return
+            finally:
+                self._checking = False
+            delivery.checked += 1
+            if not whole:
+                delivery.damaged += 1
+
+        self._checking = True
+        self._coordinator.hass.async_create_background_task(
+            check(), "tuya_peephole keyframe check"
+        )
+
+    def camera_woke(self, motion: bool = False) -> None:
+        """The camera woke or saw motion by itself: end a pause.
+
+        A wake report early in a pause may answer our own wake packets;
+        a motion report never does.
+        """
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:  # called from the MQTT client's thread
+            self._coordinator.hass.loop.call_soon_threadsafe(self.camera_woke, motion)
+            return
+        since = self._waiting_since
+        if not self.standby or since is None:
+            return
+        if motion or now - since >= WAKE_ECHO:
+            self._retry_now.set()
+
     def record_clip(self, filename: str, duration: int, lookback: int) -> None:
         """Take a point-in-time snapshot of the ring before returning to HA."""
         now = asyncio.get_running_loop().time()
@@ -166,9 +342,21 @@ class LiveStream:
         if self._clip is not None:
             self._clip.extend(now, duration)
             return
-        history = self._ring.snapshot(now - lookback) if self.video_arriving else []
+        # The pictures from before a reconnect, or from before the receiver
+        # began waiting for a keyframe after a lost packet, are still what
+        # happened in the seconds asked for. Leave out only history that
+        # ends before those seconds begin.
+        history = self._ring.snapshot(now - lookback)
+        fresh = self.video_arriving
+        if history and not fresh and history[-1].time < now - lookback:
+            history = []
         clip = self._clip = Clip(
-            self._coordinator.hass, filename, now, duration, history
+            self._coordinator.hass,
+            filename,
+            now,
+            duration,
+            history,
+            resume_at_keyframe=not fresh,
         )
         self._recording = self._coordinator.hass.async_create_background_task(
             self._async_record(clip), "tuya_peephole record clip"
@@ -307,19 +495,31 @@ class LiveStream:
 
     async def _async_backoff(self, delay: float) -> None:
         """Wait between failed batches unless a viewer or clip needs video now."""
+        self._waiting_since = asyncio.get_running_loop().time()
         try:
             await asyncio.wait_for(self._retry_now.wait(), delay)
         except TimeoutError:
             pass
         finally:
+            self._waiting_since = None
             self._retry_now.clear()
+
+    async def _async_busy_pause(self, delay: float) -> None:
+        """Wait out a refusal. A viewer, a clip or motion does not end it."""
+        await asyncio.sleep(delay)
+
+    @property
+    def _in_demand(self) -> bool:
+        """Someone is waiting for video right now."""
+        return bool(self._viewers) or self._clip is not None
 
     async def _async_run(self) -> None:
         """Retry in batches for standby and for the bounded life of a clip."""
         # HA starts background tasks eagerly. Let open() register its viewer
         # and store the task before the first attempt (or an immediate exit).
         await asyncio.sleep(0)
-        delay = RETRY_MIN
+        delay = brief_delay = RETRY_MIN
+        busy_delay = BUSY_DELAY
         attempted = False
         try:
             async with self._coordinator.camera_lock:
@@ -346,20 +546,40 @@ class LiveStream:
                             if self._only_warm:
                                 return
                             delay = RETRY_MIN
+                            busy_delay = BUSY_DELAY
                             failed = 0
                             connected = False
+                            if self._video_seconds >= SHORT_SESSION or self._in_demand:
+                                brief_delay = RETRY_MIN
+                            else:
+                                # A camera that keeps hanging up is not
+                                # called back at once, over and over.
+                                await self._async_backoff(brief_delay)
+                                brief_delay = min(brief_delay * 2, RETRY_MAX)
                             continue
                         failed += 1
                         connected = connected or reached
-                        if not reached:
+                        if self._busy:
+                            if failed < LIVE_ATTEMPTS:
+                                await self._async_busy_pause(busy_delay)
+                            busy_delay = min(busy_delay * 2, BUSY_DELAY_MAX)
+                        elif not reached:
                             use_relays = True
                     if connected:
                         self._coordinator.mark_camera_asleep("connected without video")
                     if not self.persistent:
                         return
                     _LOGGER.debug("No video, retrying in %ds", delay)
-                    await self._async_backoff(delay)
-                    delay = min(delay * 2, RETRY_MAX)
+                    # A viewer or clip that arrived during the batch had its
+                    # request to hurry cleared by the attempts that followed.
+                    wait = min(delay, RETRY_MAX) if self._in_demand else delay
+                    if self._busy:
+                        await self._async_busy_pause(busy_delay)
+                        wait = max(wait - busy_delay, 0)
+                    await self._async_backoff(wait)
+                    delay = min(
+                        delay * 2, RETRY_MAX if self._in_demand else RETRY_IDLE_MAX
+                    )
         finally:
             if self._task is asyncio.current_task():
                 self._task = None
@@ -371,16 +591,28 @@ class LiveStream:
         loop = asyncio.get_running_loop()
         session = None
         started = None
+        delivery = self._delivery = _Delivery(loop.time())
+        self._busy = False
+        self._reconnect = False
         try:
             await asyncio.wait({wake}, timeout=WAKE_HEAD_START)
             if wake.done() and not wake.result():
                 _LOGGER.debug("Wake not confirmed, trying anyway")
             await self._coordinator.async_prepare_webrtc_config()
-            session = LiveSession(self._coordinator, use_relays)
+            declared = declared_video(self._coordinator.api.cached_webrtc_config)
+            self.camera_declares = declared_text(declared) or None
+            session = LiveSession(
+                self._coordinator,
+                use_relays,
+                _FIXED_WAYS.get(self._transport, self._use_channel),
+            )
+            session.report_extra = delivery.text
             self._session = session
+            self._new_session = True
             session.decoding = bool(self._viewers)
             self.settled = False
             if not await session.async_start():
+                delivery.ended = "no stream"
                 return False, session.connected
             started = loop.time()
             delivered = await self._async_receive(session, first, wake)
@@ -392,9 +624,16 @@ class LiveStream:
             self.settled = False
             if started is not None:
                 self.last_session_seconds = round(loop.time() - started, 2)
-            # Never splice stale history into a new trigger. The active clip
-            # retains its own references and waits for a matching keyframe.
-            self._ring.clear()
+            self._delivery = None
+            if session is not None:
+                try:
+                    self._conclude(session, delivery)
+                except Exception:
+                    # A summary must not delay the hang-up
+                    _LOGGER.debug("Could not summarize the session", exc_info=True)
+            # The ring keeps its pictures: a clip asked for during the
+            # reconnect still gets the seconds before it (record_clip drops
+            # history that has grown too old).
             self._last_video = None
             self._report_video(loop.time())
             # Even when stop() races a reconnect, finish hanging up before
@@ -408,6 +647,60 @@ class LiveStream:
             except asyncio.CancelledError:
                 await cleanup
                 raise
+
+    def _conclude(self, session: LiveSession, delivery: _Delivery) -> None:
+        """Keep what the connection showed and hand it to the session report."""
+        channel = bool(getattr(session, "datachannel", False))
+        hung_up = bool(getattr(session, "hung_up", False))
+        self._busy = (
+            hung_up
+            and not delivery.pictures
+            and getattr(session, "close_reason", None) == CLOSE_REASON_BUSY
+        )
+        if delivery.pictures:
+            self.last_result = "video"
+            self.video_transport = "data_channel" if channel else "track"
+            self._home_channel = self._use_channel = channel
+            self._way_failures = 0
+        elif self._busy:
+            self.last_result = "camera_busy"
+        elif hung_up:
+            self.last_result = "camera_hung_up"
+        elif delivery.first_packet is not None:
+            self.last_result = "packets_without_keyframe"
+        elif session.connected:
+            self.last_result = "connected_without_packets"
+        elif getattr(session, "answer_after", None) is not None:
+            self.last_result = "answered_not_connected"
+        elif getattr(session, "offered", True):
+            self.last_result = "no_answer"
+        else:
+            self.last_result = "not_started"
+        if delivery.keyframes > 1:
+            self.keyframe_interval = round(delivery.key_gap, 1)
+        if delivery.first_picture is not None and delivery.last is not None:
+            self._video_seconds = delivery.last - delivery.first_picture
+        else:
+            self._video_seconds = 0.0
+        # A call that was cut short (a viewer left, a snapshot took over,
+        # an option changed) says nothing about the way it asked.
+        ran_its_course = bool(delivery.ended)
+        if not delivery.ended:
+            delivery.ended = "stopped"
+        if (
+            ran_its_course
+            and not delivery.pictures
+            and not self._busy
+            and getattr(session, "offered", True)
+            and self._transport not in _FIXED_WAYS
+        ):
+            self._way_failures += 1
+            limit = WAY_FAILURES if channel == self._home_channel else 1
+            if self._way_failures >= limit:
+                self._use_channel = not channel
+                self._way_failures = 0
+        # The periodic update may be up to 30 s away, and a long pause next
+        self._coordinator.async_update_listeners()
 
     async def _async_receive(
         self, session: LiveSession, first: bool, wake: asyncio.Task[bool]
@@ -426,6 +719,8 @@ class LiveStream:
         last_packet = last_frame = loop.time()
         was_awake = delivered = False
         while not session.ended:
+            if self._reconnect:
+                break  # an option asks for the other way
             was_awake = was_awake or self._camera_awake
             frame = await session.async_next_frame(timeout=1)
             if self._last_video is not None:
@@ -463,5 +758,18 @@ class LiveStream:
                 or now - last_frame >= SNAPSHOT_NO_FRAME_TIMEOUT
             ):
                 _LOGGER.debug("Live view: video stopped, reconnecting")
+                if self._delivery is not None:
+                    self._delivery.ended = (
+                        f"no packet for {now - last_packet:.0f} s"
+                        if now - last_packet >= max_silence
+                        else f"no complete picture for {now - last_frame:.0f} s"
+                    )
                 break
+        else:
+            if self._delivery is not None:
+                self._delivery.ended = (
+                    "camera hung up"
+                    if getattr(session, "hung_up", False)
+                    else "connection closed"
+                )
         return delivered or self._last_video is not None

@@ -8,6 +8,7 @@ subclass. Used by snapshots (one decoded frame) and the live view.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -455,6 +456,153 @@ def build_aiortc_ice_servers(p2p_ices: list[dict[str, Any]]) -> list[Any]:
     return servers
 
 
+_SDP_DIRECTIONS = frozenset({"sendrecv", "sendonly", "recvonly", "inactive"})
+_CANDIDATE_TYPES = ("host", "srflx", "prflx", "relay")
+# Codec names an answer may put into the report, by lower-case spelling.
+# Anything else is text chosen by the other side and is shown as "other".
+_CODEC_NAMES = {
+    name.lower(): name
+    for name in (
+        "H264", "H265", "HEVC", "VP8", "VP9", "AV1", "PCMU", "PCMA", "opus",
+        "G722", "AAC", "rtx", "red", "ulpfec", "flexfec",
+    )
+}
+_REPORT_MEDIA_MAX = 4
+# The channel a Tuya camera sends its video through when the offer asks for
+# it with datachannel_enable, as go2rtc's Tuya source does for H.265 cameras.
+DATACHANNEL_LABEL = "fmp4Stream"
+DATACHANNEL_MAX_RETRANSMITS = 5
+# close_reason of the camera's hang-up when a call comes too soon after the
+# previous one ended. It takes calls again some 30-40 s later.
+CLOSE_REASON_BUSY = 93
+_PC_STATES = frozenset(
+    {"new", "checking", "connecting", "connected", "completed", "disconnected",
+     "failed", "closed"}
+)
+
+_DECLARED_STREAMS = {2: "main", 4: "sub"}
+_DECLARED_CODECS = {2: "h264", 4: "hevc"}
+
+
+def declared_video(config: Any) -> list[tuple[str, str, int, int]]:
+    """Read what the camera says it sends from the cloud's description of it.
+
+    Returns (stream, codec, width, height) for at most four streams: fixed
+    words and small numbers only, so the result can be logged.
+    """
+    skill = config.get("skill") if isinstance(config, dict) else None
+    if isinstance(skill, str):
+        try:
+            skill = json.loads(skill)
+        except ValueError:
+            return []
+    videos = skill.get("videos") if isinstance(skill, dict) else None
+    if not isinstance(videos, list):
+        return []
+
+    def number(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    streams: list[tuple[str, str, int, int]] = []
+    for video in videos[:4]:
+        if not isinstance(video, dict):
+            continue
+        size = [number(video.get(key)) for key in ("width", "height")]
+        width, height = (
+            value if value is not None and 0 <= value <= 9999 else 0
+            for value in size
+        )
+        streams.append(
+            (
+                _DECLARED_STREAMS.get(number(video.get("streamType")), "other"),
+                _DECLARED_CODECS.get(number(video.get("codecType")), "other"),
+                width,
+                height,
+            )
+        )
+    return streams
+
+
+def declared_text(streams: list[tuple[str, str, int, int]]) -> str:
+    """Put declared streams into words for the log and the attributes."""
+    return ", ".join(
+        f"{stream} {codec} {width}x{height}"
+        for stream, codec, width, height in streams
+    )
+
+
+def _one_fingerprint(sdp: str) -> str:
+    """Leave the SHA-256 fingerprint only, as browsers and go2rtc send it.
+
+    aiortc lists three per media section, half a kilobyte each time, and
+    the camera is said to take a message of at most 8 kB.
+    """
+    if "\r\na=fingerprint:sha-256 " not in sdp:
+        return sdp
+    return re.sub(r"\r\na=fingerprint:sha-(?:384|512) [^\r\n]*", "", sdp)
+
+
+def summarize_answer(sdp: str) -> str:
+    """Describe an SDP answer with nothing that identifies a network.
+
+    Media kinds, codec names, directions and how many candidates of each
+    type: no addresses, ports, ICE credentials or fingerprints.
+    """
+    media: list[str] = []
+    candidates = dict.fromkeys(_CANDIDATE_TYPES, 0)
+    kind: str | None = None
+    codecs: list[str] = []
+    direction = "sendrecv"
+    rejected = False
+
+    def flush() -> None:
+        if kind is not None and len(media) < _REPORT_MEDIA_MAX:
+            text = f"{kind} {'/'.join(codecs) or 'no codec'} {direction}"
+            if kind == "data":
+                text = "data channel"
+            media.append(text + (" rejected" if rejected else ""))
+
+    for line in sdp.replace("\r", "").split("\n"):
+        if line.startswith("m="):
+            flush()
+            words = line[2:].split()
+            name = words[0] if words else ""
+            kind = {"video": "video", "audio": "audio", "application": "data"}.get(
+                name, "other"
+            )
+            codecs, direction = [], "sendrecv"
+            rejected = len(words) > 1 and words[1] == "0"
+        elif line.startswith("a=candidate:"):
+            words = line.split()
+            if "typ" in words[:-1]:
+                found = words[words.index("typ") + 1]
+                if found in candidates:
+                    candidates[found] += 1
+        elif kind is None:
+            continue
+        elif line.startswith("a=rtpmap:"):
+            name = line.partition(" ")[2].partition("/")[0]
+            name = _CODEC_NAMES.get(name.lower(), "other")
+            if name not in codecs:
+                codecs.append(name)
+        elif line.startswith("a=") and line[2:] in _SDP_DIRECTIONS:
+            direction = line[2:]
+    flush()
+    found = ", ".join(f"{count} {name}" for name, count in candidates.items() if count)
+    return f"{'; '.join(media) or 'no media'}; candidates: {found or 'none'}"
+
+
+async def _async_drain(track: Any) -> None:
+    """Read and drop what a track delivers until it ends."""
+    try:
+        while True:
+            await track.recv()
+    except Exception:  # noqa: BLE001 - MediaStreamError when the track ends
+        return
+
+
 class ServerWebRTCSession:
     """Base class for a server-side WebRTC session receiving camera video.
 
@@ -468,18 +616,36 @@ class ServerWebRTCSession:
     _label = "WebRTC"
 
     def __init__(
-        self, coordinator: TuyaPeepholeCoordinator, use_relays: bool = False
+        self,
+        coordinator: TuyaPeepholeCoordinator,
+        use_relays: bool = False,
+        datachannel: bool = False,
     ) -> None:
         """Initialize the session.
 
         Args:
             coordinator: The Tuya Peephole coordinator instance.
+            datachannel: Ask for the video through the camera's media data
+                channel instead of the video track.
             use_relays: Connect through Tuya's STUN/TURN servers too. Its
                 media server is normally reachable directly, and video then
                 starts sooner, so this is for networks that block that.
         """
         self._coordinator = coordinator
         self.use_relays = use_relays
+        self.datachannel = datachannel
+        self._channel: Any = None  # RTCDataChannel
+        self._channel_stage = "not opened"
+        self.channel_closed = False
+        self.channel_codec: str | None = None  # "hevc", "h264" or "other"
+        self.channel_packets = 0
+        self._video_ssrc: int | None = None
+        self._drains: list[asyncio.Task[None]] = []
+        # The camera's own hang-up (a "disconnect" message) and its reason
+        self.hung_up = False
+        self.close_reason: int | None = None
+        self._unrouted: dict[int, int] = {}  # payload type: packets refused
+        self._rtp_seen: list[int] | None = None  # [RTP packets decrypted]
         self._receiver: Any = None  # RTCRtpReceiver of the video
         self.connected = False  # whether the PeerConnection ever connected
         self._pc: Any = None  # RTCPeerConnection (typed as Any for optional dep)
@@ -489,6 +655,22 @@ class ServerWebRTCSession:
         self._started = False
         self._stopped = False
         self._stop_task: asyncio.Task[None] | None = None
+
+        # Facts for the one-line report at the end (never signaling data)
+        self._began: float | None = None
+        self._stage = "start"
+        self._outcome = ""
+        self._reported = False
+        self.answer_after: float | None = None
+        self.answer_media = ""
+        self.connected_after: float | None = None
+        self.offered = False  # whether the camera was asked for a stream
+        self.declared: list[tuple[str, str, int, int]] = []
+        self.offer_size = 0  # characters of the offer message as sent
+        self._route_text = ""
+        # The owner's own facts. Asked for when the report is written, which
+        # can be before the owner notices that the connection failed.
+        self.report_extra: Callable[[], str] | None = None
 
         # MQTT signaling state
         self._subscribe_topic: str | None = None
@@ -511,6 +693,12 @@ class ServerWebRTCSession:
     async def _async_close_media(self) -> None:
         """Release media sinks during stop."""
 
+    def _on_channel_video(self, data: bytes) -> None:
+        """Handle one RTP packet of video from the data channel."""
+
+    def _on_remote_end(self) -> None:
+        """React to the camera hanging up or closing the data channel."""
+
     # --- Session lifecycle ---
 
     async def async_start(self) -> bool:
@@ -525,6 +713,9 @@ class ServerWebRTCSession:
             )
             return False
 
+        loop = asyncio.get_running_loop()
+        self._began = loop.time()
+        self._stage = "cloud config"
         try:
             # Step 1: Fetch WebRTC config from Tuya API
             webrtc_config = (
@@ -535,6 +726,7 @@ class ServerWebRTCSession:
             moto_id = webrtc_config["motoId"]
             auth = webrtc_config["auth"]
             p2p_ices = webrtc_config.get("p2pConfig", {}).get("ices", [])
+            self.declared = declared_video(webrtc_config)
 
             # Step 2: uid is the msid the live MQTT connection logged in
             # with. The camera answers on /av/u/{msid} and the broker only
@@ -546,11 +738,13 @@ class ServerWebRTCSession:
                 _LOGGER.debug(
                     "Cannot start %s session: MQTT msid unknown", self._label
                 )
+                self._outcome = "MQTT session unknown"
                 return False
             self._uid = uid
             self._moto_id = moto_id
 
             # Step 3: Build ICE server configuration
+            self._stage = "offer"
             config = RTCConfiguration(
                 iceServers=(
                     build_aiortc_ice_servers(p2p_ices)
@@ -563,24 +757,38 @@ class ServerWebRTCSession:
             self._pc = RTCPeerConnection(configuration=config)
             self._setup_media()
 
-            # Step 5: Add recvonly video transceiver
+            # Step 5: Add recvonly video transceiver. With the data channel
+            # the offer has the shape that worked on this kind of peephole
+            # with aiortc (this integration's early feat/live-restream
+            # branch): audio first, or the camera sends a corrupt answer
+            # (also noted in go2rtc's Tuya source), and receive-only.
+            if self.datachannel:
+                self._pc.addTransceiver("audio", direction="recvonly")
             transceiver = self._pc.addTransceiver(
                 "video", direction="recvonly"
             )
             self._receiver = transceiver.receiver
             install_hole_skipping_jitter_buffer(
-                self._receiver, self._coordinator.live_stream.on_packet
+                self._receiver,
+                None if self.datachannel else self._coordinator.live_stream.on_packet,
             )
             self._setup_video_receiver(self._receiver)
+            if self.datachannel:
+                self._setup_channel()
 
             # Step 6: Register track handler
             @self._pc.on("track")
             async def on_track(track: Any) -> None:
-                if track.kind == "video" and not self._stopped:
+                if self._stopped:
+                    return
+                if track.kind == "video":
                     _LOGGER.debug(
                         "%s session received video track", self._label
                     )
                     await self._async_on_video_track(track)
+                else:
+                    # Nobody listens: keep its queue from growing for days
+                    self._drains.append(loop.create_task(_async_drain(track)))
 
             # Step 7: Register connection state change handler
             @self._pc.on("connectionstatechange")
@@ -591,11 +799,16 @@ class ServerWebRTCSession:
                 )
                 if state == "connected":
                     self.connected = True
+                    if self.connected_after is None:
+                        self.connected_after = loop.time() - self._began
+                        # aioice forgets the pair once the connection drops
+                        self._route_text = self._route()
                 if state == "failed":
                     _LOGGER.debug(
                         "%s PeerConnection failed, stopping session",
                         self._label,
                     )
+                    self._outcome = self._outcome or "connection failed"
                     await self.async_stop()
 
             # Step 8: Create SDP offer
@@ -612,6 +825,7 @@ class ServerWebRTCSession:
                     "Cannot start %s session: MQTT not connected",
                     self._label,
                 )
+                self._outcome = "MQTT not connected"
                 return False
 
             self._subscribe_topic = (
@@ -637,11 +851,14 @@ class ServerWebRTCSession:
 
             # Step 11: Build and publish offer
             cleaned_sdp = strip_sdp_extmap(offer.sdp)
+            if self.datachannel:
+                cleaned_sdp = _one_fingerprint(cleaned_sdp)
             offer_payload = build_offer_payload(
                 sdp=cleaned_sdp,
                 auth=auth,
                 ice_servers=p2p_ices,
                 stream_type=WEBRTC_STREAM_TYPE_HD,
+                datachannel_enable=self.datachannel,
             )
             offer_message = build_protocol_302_message(
                 msg_type="offer",
@@ -654,7 +871,10 @@ class ServerWebRTCSession:
             mqtt_client.publish(
                 self._publish_topic, offer_message, qos=1
             )
+            self.offer_size = len(offer_message)
             _LOGGER.debug("%s offer published", self._label)
+            self._stage = "answer"
+            self.offered = True
 
             # Step 12: Wait for SDP answer
             try:
@@ -668,6 +888,7 @@ class ServerWebRTCSession:
                     self._label,
                     WEBRTC_SESSION_TIMEOUT,
                 )
+                self._outcome = f"no answer in {WEBRTC_SESSION_TIMEOUT} s"
                 return False
 
             # Step 13: Set remote description from received answer
@@ -675,15 +896,24 @@ class ServerWebRTCSession:
                 _LOGGER.debug(
                     "%s answer SDP is None after event", self._label
                 )
+                # The camera can hang up instead of answering
+                self._outcome = "no answer" if self.hung_up else "empty answer"
                 return False
+            self.answer_after = loop.time() - self._began
+            self.answer_media = summarize_answer(self._answer_sdp)
+            self._stage = "remote description"
 
             await self._pc.setRemoteDescription(
                 RTCSessionDescription(
                     sdp=self._answer_sdp, type="answer"
                 )
             )
+            # Only now: bundling has just moved the receiver to the transport
+            # of the first media section, which is audio with a data channel
+            self._count_unrouted()
 
             self._started = True
+            self._stage = "media"
             _LOGGER.debug("%s session started", self._label)
             return True
 
@@ -692,6 +922,7 @@ class ServerWebRTCSession:
             _LOGGER.debug(
                 "Failed to start %s session (%s)", self._label, type(err).__name__
             )
+            self._outcome = f"failed at {self._stage} ({type(err).__name__})"
             return False
         finally:
             if not self._started:
@@ -702,7 +933,9 @@ class ServerWebRTCSession:
         if self._receiver is None:
             return 0
         stats = (await self._receiver.getStats()).values()
-        return sum(s.packetsReceived for s in stats if s.type == "inbound-rtp")
+        return self.channel_packets + sum(
+            s.packetsReceived for s in stats if s.type == "inbound-rtp"
+        )
 
     def _on_signaling_message(self, payload: bytes) -> None:
         """Handle incoming MQTT protocol 302 message (answer or candidate).
@@ -731,6 +964,189 @@ class ServerWebRTCSession:
         elif msg_type == "candidate":
             _LOGGER.debug("%s received ICE candidate", self._label)
 
+        elif msg_type == "disconnect":
+            reason = msg_data.get("close_reason") if isinstance(msg_data, dict) else None
+            if (
+                isinstance(reason, str)
+                and reason.isascii()
+                and reason.isdigit()
+                and len(reason) <= 4
+            ):
+                reason = int(reason)
+            if (
+                isinstance(reason, bool)
+                or not isinstance(reason, int)
+                or not 0 <= reason <= 9999
+            ):
+                reason = None
+            self.close_reason = reason
+            self.hung_up = True
+            _LOGGER.debug("%s: the camera hung up", self._label)
+            # A hang-up can come instead of the answer
+            self._answer_event.set()
+            self._on_remote_end()
+
+    # --- Video through the data channel ---
+
+    def _setup_channel(self) -> None:
+        """Open the camera's media channel; its handshake follows go2rtc's:
+
+        client -> {"type": "codec", "msg": ""}
+        camera -> {"type": "codec", "msg": "hev1.1.6.L123.b0"}
+        client -> {"type": "start", "msg": "frame"}
+        camera -> {"type": "recv", "msg": "{\"video\":{\"ssrc\":0},...}"}
+        client -> {"type": "complete", "msg": ""}
+
+        after which the camera sends RTP packets as binary messages.
+        """
+        channel = self._pc.createDataChannel(
+            DATACHANNEL_LABEL,
+            ordered=True,
+            maxRetransmits=DATACHANNEL_MAX_RETRANSMITS,
+        )
+        self._channel = channel
+
+        @channel.on("open")
+        def on_open() -> None:
+            self._channel_stage = "opened"
+            self._send_control("codec")
+
+        @channel.on("message")
+        def on_message(message: Any) -> None:
+            if isinstance(message, str):
+                self._on_control(message)
+            elif (
+                self._video_ssrc is not None
+                and len(message) >= 12
+                and int.from_bytes(message[8:12], "big") == self._video_ssrc
+                and not self._stopped
+            ):
+                self.channel_packets += 1
+                self._on_channel_video(message)
+
+        @channel.on("close")
+        def on_close() -> None:
+            if not self._stopped:
+                self.channel_closed = True
+                self._on_remote_end()
+
+    def _send_control(self, kind: str, text: str = "") -> None:
+        channel = self._channel
+        if channel is None or channel.readyState != "open":
+            return
+        try:
+            channel.send(json.dumps({"type": kind, "msg": text}))
+        except Exception:  # noqa: BLE001 - the channel closed meanwhile
+            _LOGGER.debug("%s: could not send to the data channel", self._label)
+
+    def _on_control(self, text: str) -> None:
+        """Handle a control message of the camera's media channel."""
+        try:
+            message = json.loads(text)
+            kind, body = message.get("type"), message.get("msg")
+        except (ValueError, AttributeError):
+            return
+        if kind == "codec":
+            name = body.lower() if isinstance(body, str) else ""
+            if name.startswith(("hev1", "hvc1", "hevc", "h265")):
+                self.channel_codec = "hevc"
+            elif name.startswith(("avc1", "avc3", "h264")):
+                self.channel_codec = "h264"
+            else:
+                self.channel_codec = "other"
+            self._channel_stage = "codec told"
+            self._send_control("start", "frame")
+        elif kind == "recv":
+            try:
+                streams = json.loads(body) if isinstance(body, str) else body
+                ssrc = streams["video"]["ssrc"]
+            except (ValueError, KeyError, TypeError):
+                return
+            if isinstance(ssrc, bool) or not isinstance(ssrc, int):
+                return
+            self._video_ssrc = ssrc
+            self._channel_stage = "streams told"
+            self._send_control("complete")
+
+    def _channel_text(self) -> str:
+        """Progress of the data channel, for the report."""
+        if self._video_ssrc is not None:
+            found = f"{self.channel_packets} video packets"
+        else:
+            found = {
+                "not opened": "not opened",
+                "opened": "opened, the camera did not reply",
+                "codec told": "the camera did not describe its streams",
+            }.get(self._channel_stage, "state unknown")
+        if self.channel_codec is not None:
+            found = f"codec {self.channel_codec}, {found}"
+        if self.channel_closed:
+            found += ", closed by the camera"
+        return f"data channel: {found}"
+
+    def _count_unrouted(self) -> None:
+        """Count RTP packets aiortc drops because nothing claims them.
+
+        A packet whose payload type the answer did not announce never
+        reaches the receiver or its statistics, so a camera that sends
+        another type than it announced would look silent.
+        """
+        try:
+            router = self._receiver.transport._rtp_router
+            route = router.route_rtp
+        except Exception:  # noqa: BLE001 - private aiortc field
+            return
+        counts = self._unrouted
+        seen = [0]
+
+        def counted(packet: Any) -> Any:
+            # Only packets that were decrypted and parsed get this far
+            seen[0] += 1
+            receiver = route(packet)
+            if receiver is None:
+                kind = getattr(packet, "payload_type", None)
+                if isinstance(kind, int) and (kind in counts or len(counts) < 16):
+                    counts[kind] = counts.get(kind, 0) + 1
+            return receiver
+
+        try:
+            router.route_rtp = counted
+        except Exception:  # noqa: BLE001 - private aiortc field
+            return
+        self._rtp_seen = seen
+
+    async def _async_traffic_text(self) -> str:
+        """How much arrived over the connection at all, and what was refused."""
+        parts = []
+        try:
+            stats = [
+                s
+                for s in (await self._receiver.getStats()).values()
+                if getattr(s, "type", "") == "transport"
+            ]
+            received = sum(s.bytesReceived for s in stats)
+            datagrams = sum(s.packetsReceived for s in stats)
+            text = f"{received // 1024} kB in {datagrams} datagrams received in all"
+            if self._rtp_seen is not None:
+                # Far fewer than the datagrams, on the video track, means
+                # that what came could not be decrypted or was not RTP
+                text += f", {self._rtp_seen[0]} of them RTP"
+            parts.append(text)
+        except Exception:
+            # Statistics are optional
+            _LOGGER.debug("No transport statistics", exc_info=True)
+        if self._unrouted:
+            total = sum(self._unrouted.values())
+            kinds = ", ".join(str(kind) for kind in sorted(self._unrouted)[:6])
+            parts.append(f"{total} packets not accepted (payload type {kinds})")
+        return ", ".join(parts)
+
+    def _hang_up_text(self) -> str:
+        if self.close_reason is None:
+            return "camera hung up (no reason given)"
+        busy = ", busy" if self.close_reason == CLOSE_REASON_BUSY else ""
+        return f"camera hung up (reason {self.close_reason}{busy})"
+
     async def async_stop(self) -> None:
         """Share teardown between a peer failure, cancellation and the owner."""
         if self._stop_task is None:
@@ -743,12 +1159,102 @@ class ServerWebRTCSession:
             await self._stop_task
             raise
 
+    def _route(self) -> str:
+        """Kind of route the media takes: candidate types, never addresses."""
+        try:
+            ice = self._receiver.transport.transport
+            pair = next(iter(ice._connection._nominated.values()))
+            kinds = (pair.local_candidate.type, pair.remote_candidate.type)
+        except Exception:  # noqa: BLE001 - private aiortc and aioice fields
+            return "route unknown"
+        if all(kind in _CANDIDATE_TYPES for kind in kinds):
+            return "/".join(kinds)
+        return "route unknown"
+
+    async def async_video_counts(self) -> tuple[int, bool]:
+        """Video packets so far, and whether the camera's RTCP reports came."""
+        if self._receiver is None:
+            return 0, False
+        try:
+            stats = list((await self._receiver.getStats()).values())
+        except Exception:  # noqa: BLE001 - statistics are optional
+            return 0, False
+        packets = sum(
+            s.packetsReceived for s in stats if getattr(s, "type", "") == "inbound-rtp"
+        )
+        reports = any(getattr(s, "type", "") == "remote-outbound-rtp" for s in stats)
+        return packets, reports
+
+    async def _async_report(self) -> None:
+        """Log one line about this session at the normal level.
+
+        Debug logging of this integration stays off on real systems, since
+        signaling carries keys. This line has only timings, counts and
+        names, and is what tells apart a camera that did not answer, one
+        that could not be reached, and one that connected but sent nothing.
+        """
+        if self._began is None or self._reported:
+            return
+        self._reported = True
+        wake = getattr(self._coordinator, "wake_note", None)
+        parts = [f"wake {wake}"] if isinstance(wake, str) else []
+        if self.declared:
+            parts.append(f"camera declares {declared_text(self.declared)}")
+        if self.offer_size:
+            # The camera is said to take a message of at most 8 kB
+            parts.append(f"offer {self.offer_size / 1000:.1f} kB")
+        if self.answer_after is None:
+            parts.append(self._outcome or f"stopped at {self._stage}")
+        else:
+            parts.append(f"answer in {self.answer_after:.1f} s ({self.answer_media})")
+            if self.connected_after is None:
+                states = [
+                    state
+                    for state in (
+                        getattr(self._pc, "connectionState", None),
+                        getattr(self._pc, "iceConnectionState", None),
+                    )
+                    if isinstance(state, str) and state in _PC_STATES
+                ]
+                parts.append(f"never connected ({'/'.join(states) or 'state unknown'})")
+            else:
+                route = self._route_text or self._route()
+                parts.append(f"connected in {self.connected_after:.1f} s ({route})")
+            if self.datachannel:
+                parts.append(self._channel_text())
+            packets, reports = await self.async_video_counts()
+            where = " on the track" if self.datachannel else ""
+            parts.append(
+                f"{packets} video packets{where}, "
+                f"sender reports {'yes' if reports else 'no'}"
+            )
+            traffic = await self._async_traffic_text()
+            if traffic:
+                parts.append(traffic)
+            if self._outcome:
+                parts.append(self._outcome)
+        if self.hung_up:
+            parts.append(self._hang_up_text())
+        if self.report_extra is not None:
+            parts.append(self.report_extra())
+        lasted = asyncio.get_running_loop().time() - self._began
+        parts.append(f"lasted {lasted:.1f} s")
+        _LOGGER.info("%s session: %s", self._label, "; ".join(parts))
+
     async def _async_close(self) -> None:
         """Close all remaining resources, even if an earlier step failed."""
+        try:
+            await self._async_report()
+        except Exception:  # noqa: BLE001 - a report must never block cleanup
+            _LOGGER.debug("Could not report the %s session", self._label)
         try:
             await self._async_close_media()
         except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
             _LOGGER.debug("Error closing %s media", self._label)
+
+        for drain in self._drains:
+            drain.cancel()
+        self._drains = []
 
         # Send disconnect via MQTT protocol 302
         mqtt_client = self._coordinator.mqtt_client

@@ -128,6 +128,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Held while a WebRTC session is open: the camera serves one at a time
         self.camera_lock = asyncio.Lock()
         self.live_stream = LiveStream(self)
+        self.wake_note = "not tried"  # how the last wake went, for reports
 
         # Last snapshot (JPEG) grabbed from the WebRTC stream
         # Result of the capture in progress, shared with callers that arrive
@@ -226,6 +227,8 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._camera_state != CameraState.AWAKE:
                 _LOGGER.debug("Camera wake confirmed via MQTT")
                 self._prefetch_webrtc_config()
+                # Also when it woke by itself: someone is at the door
+                self.live_stream.camera_woke()
             self._camera_state = CameraState.AWAKE
             self._awake_event.set()
             self._last_awake_at = message.sent_at
@@ -259,8 +262,10 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.async_set_updated_data, self._build_state_dict()
             )
 
-        if message.is_motion and self.stream_on_motion:
-            self.live_stream.warm_up(MOTION_STREAM_DURATION)
+        if message.is_motion:
+            self.live_stream.camera_woke(motion=True)
+            if self.stream_on_motion:
+                self.live_stream.warm_up(MOTION_STREAM_DURATION)
 
     def _prefetch_webrtc_config(self) -> None:
         """Start fetching the WebRTC config the next stream will need.
@@ -348,12 +353,14 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if self.mqtt_client is None or not self.mqtt_client.is_connected:
             _LOGGER.debug("Cannot wake camera: MQTT not connected")
+            self.wake_note = "impossible (MQTT not connected)"
             return False
 
         if self._camera_state == CameraState.AWAKE:
             # Forced wake of a camera known to be awake (no sleep signal
             # since it woke): it sends nothing back, so don't wait for it.
             self._publish_wake()
+            self.wake_note = "sent (camera already reported awake)"
             return True
 
         # Transition to WAKING state
@@ -393,6 +400,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         deadline = start + timeout
         sent = 0
         result = False
+        self.wake_note = "sent, not confirmed"
         while True:
             now = loop.time()
             if schedule is None or sent < len(schedule):
@@ -427,6 +435,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 sleep_wait.cancel()
             if self._awake_event.is_set():
                 _LOGGER.debug("Camera confirmed awake after %d wake packet(s)", sent)
+                self.wake_note = f"confirmed in {loop.time() - start:.1f} s"
                 result = True
                 break
             if self._sleep_event.is_set():
@@ -438,6 +447,7 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug(
                 "Camera wake timed out after %ds", WAKE_TIMEOUT
             )
+            self.wake_note = f"not confirmed in {timeout:.0f} s"
         return result
 
     def _publish_wake(self) -> None:

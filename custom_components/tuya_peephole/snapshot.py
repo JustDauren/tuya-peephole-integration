@@ -159,7 +159,8 @@ async def async_capture_snapshot(
         return None
 
     live = coordinator.live_stream
-    if live.active or live.persistent:
+    by_channel = live.prefers_channel
+    if live.active or live.persistent or by_channel:
         image = None
         with live.open(fresh=True) as viewer:
             # Skips the first pictures of a new stream, like SnapshotSession
@@ -177,9 +178,11 @@ async def async_capture_snapshot(
         if image is not None:
             _LOGGER.debug("Snapshot taken from the live view")
             return image
-        if live.persistent:
+        if live.persistent or by_channel:
             # A late keyframe or wake must not cause us to tear down an
             # active clip or block forever behind an always-on camera lock.
+            # And a session of our own would ask this camera the way that
+            # gives no video.
             return None
         # No await before taking the lock: a viewer that reconnects must queue
         # behind this snapshot

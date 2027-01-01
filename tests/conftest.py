@@ -1059,6 +1059,7 @@ def mock_coordinator(mock_hass_with_loop, mock_mqtt_client):
     coordinator.camera_lock = asyncio.Lock()
     coordinator.live_stream.active = False
     coordinator.live_stream.persistent = False
+    coordinator.live_stream.prefers_channel = False
     coordinator.live_stream.last_jpeg = None
     coordinator.async_fetch_events = AsyncMock(return_value=[])
     coordinator.async_teardown = AsyncMock()

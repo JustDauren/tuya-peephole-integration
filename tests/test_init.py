@@ -88,7 +88,7 @@ class TestAsyncSetupEntry:
         assert mock_hass.data[DOMAIN][mock_config_entry.entry_id] is mock_coord
         mock_api.async_login.assert_awaited_once()
         mock_coord.async_config_entry_first_refresh.assert_awaited_once()
-        mock_coord.live_stream.configure.assert_called_once_with(True, 0)
+        mock_coord.live_stream.configure.assert_called_once_with(True, 0, "track")
 
     @pytest.mark.asyncio
     async def test_setup_entry_registers_token_refresh(

@@ -28,9 +28,10 @@ _WAIT = 3
 class _Session:
     """Expose the two independent outputs of the shared receiver."""
 
-    def __init__(self, coordinator, use_relays):
+    def __init__(self, coordinator, use_relays, datachannel=False):
         self.live = coordinator.live_stream
         self.use_relays = use_relays
+        self.datachannel = datachannel
         self.frames = asyncio.Queue()
         self.ended = self.stopped = self.connected = self.decoding = False
         self.decoded = 10
@@ -80,6 +81,8 @@ def coord(mock_recording_coordinator, monkeypatch):
     monkeypatch.setattr(ls, "LiveSession", _Session)
     monkeypatch.setattr(ls, "frame_to_jpeg", MagicMock(return_value=b"jpeg"))
     monkeypatch.setattr(ls, "LIVE_IDLE_TIMEOUT", 0.01)
+    # The pause after a connection that was cut short has its own tests
+    monkeypatch.setattr(ls, "SHORT_SESSION", 0)
     return coordinator
 
 
@@ -131,9 +134,11 @@ async def test_standby_demand_and_diagnostics(coord):
     assert not first.decoding and len(coord.sessions) == 1
     first.disconnect()
     await _until(lambda: len(coord.sessions) == 2)
-    assert not live.video_arriving and not live._ring.snapshot(0)
+    # The pictures from before the reconnect stay available to a clip
+    assert not live.video_arriving and live._ring.snapshot(0)
     attrs = camera.extra_state_attributes
     assert attrs["reconnects"] == 1 and attrs["last_session_seconds"] >= 0
+    assert attrs["last_result"] == "video"
     assert attrs["last_video_packet"] is not None
     live.configure(False, 15)
     await _until(lambda: coord.sessions[-1].stopped)
@@ -169,7 +174,7 @@ async def test_standby_backoff_caps_and_resets_on_encoded_video(coord, monkeypat
     coord.connect = False
     live.configure(True, 15)
     await _until(lambda: coord.sessions and coord.sessions[-1].connected)
-    assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+    assert delays == [5, 10, 20, 40, 80, 160, 320, 640]
     assert len(coord.sessions) == 8 * ls.LIVE_ATTEMPTS + 1
     session = coord.sessions[-1]
     session.send()
@@ -223,7 +228,6 @@ async def test_hot_clip_extends_once_and_survives_reconnect(
     assert live.active and not session.stopped and not session.decoding
     session.disconnect()
     await _until(lambda: len(coord.sessions) == 2)
-    assert not live._ring.snapshot(0)
     coord.sessions[-1].send(0)
     data = await _event(coord, EVENT_RECORDING_SAVED)
     assert list(tmp_path.iterdir()) == [path]
@@ -389,10 +393,11 @@ async def test_stale_or_disabled_history_waits_for_another_key(
 
 def test_incompatible_video_leaves_gap_until_matching_key(mock_hass):
     clip = recorder.Clip(mock_hass, "/media/clip.mp4", 0, 10, [_PICTURES[0]])
-    clip.feed(replace(_PICTURES[0], config=(b"changed",)))
     clip.feed(_PICTURES[1])
+    clip.feed(replace(_PICTURES[0], config=(b"changed",)))
+    clip.feed(_PICTURES[2])
     clip.feed(_PICTURES[6])
-    assert clip._pending == [_PICTURES[6]]
+    assert clip._pending == [_PICTURES[1], _PICTURES[6]]
 
 
 @pytest.mark.asyncio
