@@ -474,9 +474,11 @@ async def test_clip_whose_video_stops_early_says_how_much_it_holds(
     live.record_clip(str(path), 0.6, 10)
     await _until(lambda: coord.sessions)
     session = coord.sessions[0]
+    # Steps shorter than MIN_VIDEO, as in real video, and more than
+    # MIN_VIDEO of them in all
     first = session.send(0)
-    await asyncio.sleep(0.1)
-    last = session.send(1)
+    session.send(1, offset=0.03)
+    last = session.send(1, offset=0.06)
     data = await _event(coord, EVENT_RECORDING_SAVED)
     held = last.time - first.time + 0.02
     assert held < 0.5
@@ -639,3 +641,66 @@ async def test_unload_waits_for_a_replaced_clip_that_is_still_being_published(
         EVENT_RECORDING_SAVED: str(first),
         EVENT_RECORDING_FAILED: str(tmp_path / "second.mp4"),
     }
+
+
+@pytest.mark.asyncio
+async def test_many_lone_pictures_do_not_add_up_to_video(
+    coord, tmp_path, monkeypatch
+):
+    """Standby on weak power joins again and again, and every join brings
+    one keyframe. However many of them a long clip collects, the holes
+    between them are not video."""
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    monkeypatch.setattr(recorder, "STEP", 0.01)
+    path = tmp_path / "many.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.8, 10)
+    await _until(lambda: coord.sessions)
+    session = coord.sessions[0]
+    for _ in range(6):  # five holes, each a whole MIN_VIDEO of "video" before
+        session.send(0)
+        await asyncio.sleep(0.08)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Video stopped after 6 pictures"}
+    assert list(tmp_path.iterdir()) == []
+    await live.async_shutdown()
+
+
+def test_a_clip_at_its_longest_cannot_be_extended(mock_hass):
+    """Its last pictures may still be on their way to the file, but it takes
+    no more: a request that comes now needs a clip of its own."""
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 50, 10, [_PICTURES[0]])
+    assert clip.extend(299, 20) is True
+    assert clip._end == 300
+    assert clip.extend(300, 20) is False
+    assert clip.extend(310, 20) is False
+    assert clip._end == 300
+
+
+def test_video_is_counted_step_by_step():
+    assert recorder._video(0.066) == pytest.approx(0.066)  # 15 pictures a second
+    assert recorder._video(0.5) == recorder.STEP  # a slow step: not all of it
+    assert recorder._video(1.0) == 0.0  # a hole
+    assert recorder._video(15.0) == 0.0
+    # Pictures held up on the way arrive all at once: each is still a picture
+    assert recorder._video(0.0) == recorder.PICTURE
+    assert recorder._video(-0.001) == recorder.PICTURE
+
+
+def test_video_that_arrives_in_bursts_after_stalls_is_a_recording(mock_hass):
+    """A reliable channel on weak Wi-Fi stalls for a second and then hands
+    over everything it held. By arrival times alone that is almost no video."""
+    history = [
+        replace(_PICTURES[0], time=cycle * 1.24 + picture * 0.005)
+        for cycle in range(16)
+        for picture in range(8)
+    ]
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 20, 10, history)
+    assert clip._hole >= recorder.MIN_VIDEO
+    assert clip._video >= recorder.MIN_VIDEO
+
+
+def test_lone_pictures_in_the_history_are_no_video_however_many(mock_hass):
+    history = [replace(_PICTURES[0], time=join * 15.0) for join in range(20)]
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 290, 10, history)
+    assert clip._video == 0.0

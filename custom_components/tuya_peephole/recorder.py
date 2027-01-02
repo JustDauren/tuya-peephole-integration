@@ -20,8 +20,13 @@ MAX_DURATION = 300
 # or from the last one to the end) has failed.
 MIN_VIDEO = 1.0
 # Video is counted picture to picture, and a step longer than this counts
-# as this much: lone pictures seconds apart are not seconds of video.
+# as this much: lone pictures seconds apart are not seconds of video. A step
+# that is a hole counts as none, or enough lone pictures would add up.
 STEP = 0.2
+# A step shorter than this counts as this much. Pictures are timed by their
+# arrival, and those held up on the way (a reliable channel on weak Wi-Fi)
+# arrive all at once: each of them is still a picture of video.
+PICTURE = 0.04
 # When the video stops before the clip ends, the file ends this long after
 # the last picture instead of holding it for the seconds that are missing.
 TAIL = 1.0
@@ -29,6 +34,13 @@ TAIL = 1.0
 # initial history (shared references to the bounded ring, never copied).
 MAX_PENDING_BYTES = 8 * 1024 * 1024
 MAX_PENDING_UNITS = 512
+
+
+def _video(step: float) -> float:
+    """Seconds of video that the step from one picture to the next stands for."""
+    if step >= MIN_VIDEO:
+        return 0.0  # a hole
+    return min(max(step, PICTURE), STEP)
 
 
 class Clip:
@@ -56,9 +68,7 @@ class Clip:
         self._first = history[0] if history else None
         self._last = history[-1].time if history else None  # newest picture
         self._pictures = len(history)
-        self._video = sum(
-            min(max(b.time - a.time, 0.0), STEP) for a, b in pairwise(history)
-        )
+        self._video = sum(_video(b.time - a.time) for a, b in pairwise(history))
         # Longest time without a picture
         self._hole = max((b.time - a.time for a, b in pairwise(history)), default=0.0)
         self._end = now + duration
@@ -78,6 +88,10 @@ class Clip:
         starts a clip of its own instead of losing the request.
         """
         if self._finalizing or self._failure:
+            return False
+        if self._first is not None and now >= self._first.time + MAX_DURATION:
+            # As long as it may be. Its last pictures may still be on their
+            # way to the file, but it takes no more.
             return False
         self._end = max(self._end, now + duration)
         if self._first is not None:
@@ -129,7 +143,7 @@ class Clip:
             return
         self._pending.append(unit)
         if self._last is not None:
-            self._video += min(max(unit.time - self._last, 0.0), STEP)
+            self._video += _video(unit.time - self._last)
             self._hole = max(self._hole, unit.time - self._last)
         self._last = unit.time
         self._pictures += 1
