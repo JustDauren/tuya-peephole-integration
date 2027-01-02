@@ -62,10 +62,15 @@ class TuyaMQTTClient:
             reconnect_on_failure=False,
         )
         self._connected = asyncio.Event()
-        # The connection ended before the broker had accepted it
-        self._refused = asyncio.Event()
-        self._refusal: str | None = None
+        # The connection has ended: refused, closed or lost. Ends the wait
+        # of an attempt that is still waiting for the broker's answer.
+        self._ended = asyncio.Event()
+        self._ending = "the broker closed it"  # how, for the attempt's error
         self._attempted = False
+        # The attempt has ended without a connection (it failed or was
+        # cancelled): nothing of it is read or written any more, whatever
+        # its paho client still holds or does
+        self._abandoned = False
         self._misc_task: asyncio.Task[None] | None = None
 
         # User-provided callbacks
@@ -107,6 +112,8 @@ class TuyaMQTTClient:
 
     def _start_reading(self, client: mqtt.Client, fd: int) -> None:
         """Watch the socket for reads and start the misc loop (loop thread)."""
+        if self._abandoned:
+            return
         self._loop.add_reader(fd, client.loop_read)
         self._misc_task = self._loop.create_task(self._misc_loop())
 
@@ -114,6 +121,8 @@ class TuyaMQTTClient:
         self, client: mqtt.Client, userdata: Any, sock: Any
     ) -> None:
         """Remove socket reader when paho closes its socket."""
+        if self._abandoned:
+            return  # already closed, by _end(): paho is being collected
         _LOGGER.debug("MQTT socket closed, removing reader")
         self._call_in_loop(self._stop_reading, sock.fileno())
 
@@ -128,14 +137,20 @@ class TuyaMQTTClient:
         self, client: mqtt.Client, userdata: Any, sock: Any
     ) -> None:
         """Register socket writer when paho has data to send."""
-        self._call_in_loop(
-            self._loop.add_writer, sock.fileno(), client.loop_write
-        )
+        self._call_in_loop(self._start_writing, client, sock.fileno())
+
+    def _start_writing(self, client: mqtt.Client, fd: int) -> None:
+        """Watch the socket for writes (loop thread)."""
+        if self._abandoned:
+            return  # what paho queued, the login first of all, stays unsent
+        self._loop.add_writer(fd, client.loop_write)
 
     def _on_socket_unregister_write(
         self, client: mqtt.Client, userdata: Any, sock: Any
     ) -> None:
         """Remove socket writer when paho finishes sending."""
+        if self._abandoned:
+            return
         self._call_in_loop(self._loop.remove_writer, sock.fileno())
 
     async def _misc_loop(self) -> None:
@@ -168,8 +183,8 @@ class TuyaMQTTClient:
                 self._on_connected_callback()
         else:
             _LOGGER.debug("MQTT connection failed: reason_code=%s", reason_code)
-            self._refusal = str(reason_code)
-            self._refused.set()
+            self._ending = f"the broker refused it ({reason_code})"
+            self._ended.set()
 
     def _on_disconnect(
         self,
@@ -186,13 +201,15 @@ class TuyaMQTTClient:
         """
         accepted = self._connected.is_set()
         self._connected.clear()
+        # async_connect() may still be waiting for the broker's answer
+        self._ended.set()
         _LOGGER.debug("MQTT disconnected: reason_code=%s", reason_code)
         if not accepted:
             # The attempt to connect has failed, and async_connect() says
             # so. The owner never had this connection, so it has not lost
             # one and starts no reconnecting.
-            self._refused.set()
             return
+        self._ending = "it was lost as soon as it was made"
         if self._on_disconnected_callback is not None:
             self._on_disconnected_callback()
 
@@ -314,15 +331,23 @@ class TuyaMQTTClient:
         # this attempt's own, because connect() goes on in its thread when
         # the wait for it is cancelled.
         client = self._client
-        job = asyncio.get_running_loop().run_in_executor(
-            None, client.connect, broker, port, MQTT_KEEPALIVE
-        )
+
+        def connect() -> None:
+            if not self._abandoned:  # cancelled while it waited for a thread
+                client.connect(broker, port, MQTT_KEEPALIVE)
+
+        job = asyncio.get_running_loop().run_in_executor(None, connect)
         try:
             await asyncio.wait({job})
         except asyncio.CancelledError:
             # It would log in and stay connected with nobody left to close
-            # it. Not waited for: a stalled handshake can take a minute.
+            # it, perhaps with options its owner has just changed. Not
+            # waited for: a stalled handshake can take a minute. The job is
+            # not cancelled either, or nobody would learn when its socket
+            # is there to be closed; until then the socket is let go of.
             self._silence()
+            self._abandoned = True
+            self._unwatch(client)
             job.add_done_callback(lambda job: self._abandon(client, job))
             raise
         try:
@@ -360,25 +385,22 @@ class TuyaMQTTClient:
                 self._async_answer(), timeout=MQTT_CONNECT_TIMEOUT
             )
         except TimeoutError as err:
-            self._drop(client)
+            self._end(client)
             raise TuyaApiError(
                 f"MQTT connection to {broker}:{port} timed out"
             ) from err
         except asyncio.CancelledError:
-            self._drop(client)
+            self._end(client)
             raise
         if not accepted:
-            self._drop(client)
-            raise TuyaApiError(
-                "MQTT broker did not accept the connection: "
-                f"{self._refusal or 'it was closed'}"
-            )
+            self._end(client)
+            raise TuyaApiError(f"MQTT connection failed: {self._ending}")
 
     async def _async_answer(self) -> bool:
-        """Wait for the broker's answer; True if it accepted the connection."""
+        """Wait for the broker's answer; True if the connection stands."""
         waits = [
             asyncio.ensure_future(event.wait())
-            for event in (self._connected, self._refused)
+            for event in (self._connected, self._ended)
         ]
         try:
             await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
@@ -393,19 +415,32 @@ class TuyaMQTTClient:
         self._on_connected_callback = None
         self._on_disconnected_callback = None
 
-    def _drop(self, client: mqtt.Client) -> None:
-        """Close what an attempt to connect that did not complete has opened.
+    def _end(self, client: mqtt.Client) -> None:
+        """End an attempt to connect that did not become a connection.
 
-        The socket is open and the login sent, but the attempt failed or was
-        cancelled. At setup nobody else closes it, and what it later reports
-        would reach an owner that was thrown away.
+        It failed or was cancelled. At setup nobody else closes what it has
+        opened, and what it later reports would reach an owner that was
+        thrown away. From here on nothing of it is read or written, and the
+        socket is closed as it is: disconnect() would queue a goodbye behind
+        whatever paho still holds, the login first of all, and send both.
         """
         self._silence()
+        self._abandoned = True
         self._connected.clear()
-        try:
-            client.disconnect()
-        except Exception:  # noqa: BLE001 - it is being discarded
-            _LOGGER.debug("Error closing an MQTT connection that did not complete")
+        self._unwatch(client)
+        sock = client.socket()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                _LOGGER.debug("Error closing an MQTT socket that did not connect")
+
+    def _unwatch(self, client: mqtt.Client) -> None:
+        """Stop reading and writing the socket of an attempt that has ended."""
+        sock = client.socket()
+        if sock is not None and sock.fileno() >= 0:
+            self._loop.remove_reader(sock.fileno())
+            self._loop.remove_writer(sock.fileno())
         if self._misc_task is not None:
             self._misc_task.cancel()
             self._misc_task = None
@@ -414,7 +449,7 @@ class TuyaMQTTClient:
         """connect() has ended in its thread after its attempt was cancelled."""
         if not job.cancelled():
             job.exception()  # looked at, so not reported as unseen
-        self._drop(client)
+        self._end(client)
 
     def subscribe(self, topic: str, qos: int = 0) -> None:
         """Subscribe to an MQTT topic.
@@ -503,6 +538,8 @@ class TuyaMQTTClient:
 
     async def async_disconnect(self) -> None:
         """Disconnect from the MQTT broker and clean up resources."""
+        if self._abandoned:
+            return  # never connected, and already closed
         _LOGGER.debug("MQTT disconnecting")
         self._client.disconnect()
         if self._misc_task is not None:

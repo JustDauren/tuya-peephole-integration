@@ -9,9 +9,12 @@ Requirements covered: MQTT-01 (connect), MQTT-03 (message parse), MQTT-04 (recon
 from __future__ import annotations
 
 import asyncio
+import socket
 import ssl
 import threading
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -131,6 +134,7 @@ class TestTuyaMQTTClientConnect:
 
         async def connect(fails: bool) -> None:
             mock_paho = MagicMock()
+            mock_paho.socket.return_value = None
             mock_paho.connect.side_effect = error if fails else None
             client = mqtt_module.TuyaMQTTClient(mock_hass_with_loop)
             with (
@@ -270,66 +274,19 @@ class TestTuyaMQTTClientConnect:
         assert paho_class.call_args.kwargs["reconnect_on_failure"] is False
 
     @pytest.mark.asyncio
-    async def test_connect_cancelled_in_its_thread_closes_what_it_opens(
-        self, mock_hass_with_loop
+    async def test_connect_cancelled_before_the_answer_closes_the_connection(
+        self,
     ) -> None:
-        """An unload or a changed option can cancel an attempt while paho's
-        connect() is still running in its thread. It goes on there, logs in,
-        and would stay connected with nobody left to close it."""
+        """connect() is through: the socket is open and the login sent. The
+        attempt is cancelled while it waits for the broker's answer. Nothing
+        more is written, not even a goodbye, and the socket is closed."""
         from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         loop = asyncio.get_running_loop()
-        entered, release = threading.Event(), threading.Event()
-        mock_paho = MagicMock()
-
-        def connect(*args) -> None:
-            entered.set()
-            assert release.wait(5)
-
-        mock_paho.connect.side_effect = connect
-        client = TuyaMQTTClient(mock_hass_with_loop)
-        heard: list[str] = []
-        client.set_on_connected_callback(lambda: heard.append("connected"))
-        client.set_on_disconnected_callback(lambda: heard.append("disconnected"))
-        with patch(
-            "custom_components.tuya_peephole.mqtt.mqtt.Client",
-            return_value=mock_paho,
-        ):
-            attempt = asyncio.create_task(
-                client.async_connect(
-                    broker="broker.example",
-                    port=8883,
-                    client_id="web_test_msid",
-                    username="web_test_msid",
-                    password="testpass",
-                )
-            )
-            assert await loop.run_in_executor(None, entered.wait, 5)
-            attempt.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await attempt  # at once: a stalled handshake can take a minute
-            mock_paho.disconnect.assert_not_called()  # nothing is open yet
-            # The broker's answer can be read before connect() has returned
-            client._on_connect(mock_paho, None, MagicMock(), 0, None)
-            assert heard == []
-            release.set()
-            async with asyncio.timeout(5):
-                while not mock_paho.disconnect.called:
-                    await asyncio.sleep(0.005)
-        # Its owner is gone and hears nothing of what happens to it
-        client._on_disconnect(mock_paho, None, MagicMock(), 0, None)
-        assert heard == []
-
-    @pytest.mark.asyncio
-    async def test_connect_cancelled_before_the_answer_closes_the_connection(
-        self, mock_hass_with_loop
-    ) -> None:
-        """connect() is through: the socket is open and the login sent. The
-        attempt is cancelled while it waits for the broker's answer."""
-        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
-
-        mock_paho = MagicMock()
-        client = TuyaMQTTClient(mock_hass_with_loop)
+        hass = MagicMock()
+        hass.loop = loop
+        client = TuyaMQTTClient(hass)
+        mock_paho, ours, peer = _paho_with_a_socket(client)
         heard: list[str] = []
         client.set_on_connected_callback(lambda: heard.append("connected"))
         waiting, wait = asyncio.Event(), client._connected.wait
@@ -339,39 +296,57 @@ class TestTuyaMQTTClientConnect:
             return await wait()
 
         client._connected.wait = observed
-        with patch(
-            "custom_components.tuya_peephole.mqtt.mqtt.Client",
-            return_value=mock_paho,
-        ):
-            attempt = asyncio.create_task(
-                client.async_connect(
-                    broker="broker.example",
-                    port=8883,
-                    client_id="web_test_msid",
-                    username="web_test_msid",
-                    password="testpass",
+        try:
+            with patch(
+                "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                return_value=mock_paho,
+            ):
+                attempt = asyncio.create_task(
+                    client.async_connect(
+                        broker="broker.example",
+                        port=8883,
+                        client_id="web_test_msid",
+                        username="web_test_msid",
+                        password="testpass",
+                    )
                 )
-            )
-            async with asyncio.timeout(5):
-                await waiting.wait()  # connect() is through
-            mock_paho.connect.assert_called_once()
+                async with asyncio.timeout(5):
+                    await waiting.wait()  # connect() is through
+                    while not mock_paho.loop_write.called:  # the login goes out
+                        await asyncio.sleep(0.005)
+                assert client._misc_task is not None
+                attempt.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await attempt
+            written = mock_paho.loop_write.call_count
+            assert ours.fileno() == -1
+            assert client._misc_task is None
+            await client.async_disconnect()  # as the owner does with a failed one
+            await asyncio.sleep(0.02)
             mock_paho.disconnect.assert_not_called()
-            attempt.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await attempt
-        mock_paho.disconnect.assert_called_once()
-        client._on_connect(mock_paho, None, MagicMock(), 0, None)  # a late answer
-        assert heard == []
+            assert mock_paho.loop_write.call_count == written
+            client._on_connect(mock_paho, None, MagicMock(), 0, None)  # a late answer
+            assert heard == []
+        finally:
+            _close_pair(loop, ours, peer)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("refused", [True, False])
-    async def test_connection_that_ends_before_it_is_accepted_fails_at_once(
-        self, mock_hass_with_loop, refused
+    @pytest.mark.parametrize(
+        ("ending", "text", "owner_heard"),
+        [
+            ("refused", "the broker refused it (ReasonCode(5))", []),
+            ("closed", "the broker closed it", []),
+            ("lost", "lost as soon as it was made", ["connected", "disconnected"]),
+        ],
+    )
+    async def test_connection_that_ends_before_the_attempt_is_over_fails_at_once(
+        self, mock_hass_with_loop, ending, text, owner_heard
     ) -> None:
-        """The broker refuses the login, or closes without an answer. That is
-        this attempt's failure, known at once: not fifteen seconds of waiting,
-        and not a lost connection for the owner to start reconnecting after
-        (at setup its coordinator is not even set up yet)."""
+        """The broker refuses the login, closes without an answer, or accepts
+        and drops the connection before the attempt has looked. Each is this
+        attempt's failure, known at once and not after fifteen seconds. Only
+        a connection that the broker had accepted is a lost one for the
+        owner (at setup its coordinator is not even set up yet)."""
         import paho.mqtt.client as mqtt
 
         from custom_components.tuya_peephole.exceptions import TuyaApiError
@@ -379,17 +354,23 @@ class TestTuyaMQTTClientConnect:
 
         loop = asyncio.get_running_loop()
         mock_paho = MagicMock()
+        mock_paho.socket.return_value = None  # paho has closed it by then
         client = TuyaMQTTClient(mock_hass_with_loop)
         heard: list[str] = []
         client.set_on_connected_callback(lambda: heard.append("connected"))
         client.set_on_disconnected_callback(lambda: heard.append("disconnected"))
 
         def answer(*args) -> None:
-            # What paho does when it has read the broker's answer
+            # What paho does when it has read the broker's answer. Both
+            # callbacks run before the attempt starts to wait for it.
             def ended() -> None:
-                if refused:
+                if ending != "closed":
                     client._on_connect(
-                        mock_paho, None, mqtt.ConnectFlags(), mqtt.ReasonCode(5), None
+                        mock_paho,
+                        None,
+                        mqtt.ConnectFlags(),
+                        mqtt.ReasonCode(5 if ending == "refused" else 0),
+                        None,
                     )
                 client._on_disconnect(
                     mock_paho, None, mqtt.DisconnectFlags(), mqtt.ReasonCode(5), None
@@ -403,7 +384,7 @@ class TestTuyaMQTTClientConnect:
                 "custom_components.tuya_peephole.mqtt.mqtt.Client",
                 return_value=mock_paho,
             ),
-            pytest.raises(TuyaApiError, match="did not accept") as raised,
+            pytest.raises(TuyaApiError, match="MQTT connection failed") as raised,
         ):
             async with asyncio.timeout(5):  # far below MQTT_CONNECT_TIMEOUT
                 await client.async_connect(
@@ -413,9 +394,202 @@ class TestTuyaMQTTClientConnect:
                     username="web_test_msid",
                     password="testpass",
                 )
-        assert ("ReasonCode(5)" in str(raised.value)) is refused
-        assert heard == []
+        assert text in str(raised.value)
+        assert heard == owner_heard
         assert client.is_connected is False
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_attempt_still_in_the_queue_never_connects(self) -> None:
+        """Home Assistant's worker threads can all be busy. An attempt that
+        was cancelled before its connect() had begun must not begin it later:
+        its owner, and the options it was made with, may be gone."""
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
+
+        loop = asyncio.get_running_loop()
+        workers = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(workers)
+        busy = threading.Event()
+        blocker = loop.run_in_executor(None, busy.wait, 5)
+        hass = MagicMock()
+        hass.loop = loop
+        mock_paho = MagicMock()
+        mock_paho.socket.return_value = None  # connect() never made one
+        client = TuyaMQTTClient(hass)
+        try:
+            with patch(
+                "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                return_value=mock_paho,
+            ):
+                attempt = asyncio.create_task(
+                    client.async_connect(
+                        broker="broker.example",
+                        port=8883,
+                        client_id="web_test_msid",
+                        username="web_test_msid",
+                        password="testpass",
+                    )
+                )
+                for _ in range(5):  # it is queued behind the busy worker
+                    await asyncio.sleep(0)
+                mock_paho.tls_set_context.assert_called_once()
+                attempt.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await attempt
+            busy.set()
+            await blocker
+            await loop.run_in_executor(None, lambda: None)  # the queue is through
+            mock_paho.connect.assert_not_called()
+        finally:
+            busy.set()
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_attempt_sends_no_login_and_closes_its_socket(
+        self,
+    ) -> None:
+        """An unload or a changed option cancels the attempt while connect()
+        is in the TLS handshake (the owner has just turned verification back
+        on, say). connect() goes on in its thread, opens the socket and
+        queues the login: nothing of that queue may be sent, the socket is
+        closed, and the owner, which is gone, hears nothing of it."""
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
+
+        loop = asyncio.get_running_loop()
+        hass = MagicMock()
+        hass.loop = loop
+        ours, peer = socket.socketpair()
+        fd = ours.fileno()
+        entered, release = threading.Event(), threading.Event()
+        mock_paho = MagicMock()
+        mock_paho.socket.return_value = None
+        client = TuyaMQTTClient(hass)
+        heard: list[str] = []
+        client.set_on_connected_callback(lambda: heard.append("connected"))
+        client.set_on_disconnected_callback(lambda: heard.append("disconnected"))
+
+        def connect(*args) -> None:
+            entered.set()
+            assert release.wait(5)
+            # What paho's connect() does once the handshake is through
+            mock_paho.socket.return_value = ours
+            client._on_socket_open(mock_paho, None, ours)
+            client._on_socket_register_write(mock_paho, None, ours)
+            time.sleep(0.05)  # the event loop runs on before connect() returns
+
+        mock_paho.connect.side_effect = connect
+        peer.send(b"x")  # something to read, were anyone reading
+        try:
+            with patch(
+                "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                return_value=mock_paho,
+            ):
+                attempt = asyncio.create_task(
+                    client.async_connect(
+                        broker="broker.example",
+                        port=8883,
+                        client_id="web_test_msid",
+                        username="web_test_msid",
+                        password="testpass",
+                    )
+                )
+                assert await loop.run_in_executor(None, entered.wait, 5)
+                attempt.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await attempt  # at once: a stalled handshake can take a minute
+                release.set()
+                async with asyncio.timeout(5):
+                    while ours.fileno() != -1:
+                        await asyncio.sleep(0.005)
+            mock_paho.loop_write.assert_not_called()  # the login stayed in the queue
+            mock_paho.loop_read.assert_not_called()
+            mock_paho.disconnect.assert_not_called()  # it would only queue more
+            assert client._misc_task is None
+            peer.settimeout(5)
+            try:
+                sent = peer.recv(16)
+            except ConnectionResetError:  # closed with our byte unread
+                sent = b""
+            assert sent == b""  # closed, and nothing was sent
+            client._on_connect(mock_paho, None, MagicMock(), 0, None)
+            client._on_disconnect(mock_paho, None, MagicMock(), 0, None)
+            assert heard == []
+        finally:
+            release.set()
+            loop.remove_reader(fd)
+            loop.remove_writer(fd)
+            ours.close()
+            peer.close()
+
+    @pytest.mark.asyncio
+    async def test_an_attempt_cancelled_with_its_socket_open_uses_it_no_more(
+        self,
+    ) -> None:
+        """connect() has opened the socket and the event loop already reads
+        and writes it; connect() has not returned yet when the attempt is
+        cancelled. From that moment nothing is read or written, and the
+        socket is closed when connect() has ended."""
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
+
+        loop = asyncio.get_running_loop()
+        hass = MagicMock()
+        hass.loop = loop
+        ours, peer = socket.socketpair()
+        fd = ours.fileno()
+        release = threading.Event()
+        mock_paho = MagicMock()
+        mock_paho.socket.return_value = None
+        mock_paho.loop_misc.return_value = 0
+        client = TuyaMQTTClient(hass)
+        heard: list[str] = []
+        client.set_on_connected_callback(lambda: heard.append("connected"))
+        client.set_on_disconnected_callback(lambda: heard.append("disconnected"))
+
+        def connect(*args) -> None:
+            mock_paho.socket.return_value = ours
+            client._on_socket_open(mock_paho, None, ours)
+            client._on_socket_register_write(mock_paho, None, ours)
+            assert release.wait(5)
+
+        mock_paho.connect.side_effect = connect
+        try:
+            with patch(
+                "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                return_value=mock_paho,
+            ):
+                attempt = asyncio.create_task(
+                    client.async_connect(
+                        broker="broker.example",
+                        port=8883,
+                        client_id="web_test_msid",
+                        username="web_test_msid",
+                        password="testpass",
+                    )
+                )
+                async with asyncio.timeout(5):
+                    while not mock_paho.loop_write.called:  # it is being written
+                        await asyncio.sleep(0.005)
+                attempt.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await attempt
+                written = mock_paho.loop_write.call_count
+                assert client._misc_task is None
+                peer.send(b"x")
+                await asyncio.sleep(0.05)
+                assert mock_paho.loop_write.call_count == written
+                mock_paho.loop_read.assert_not_called()
+                client._on_connect(mock_paho, None, MagicMock(), 0, None)
+                client._on_disconnect(mock_paho, None, MagicMock(), 0, None)
+                assert heard == []  # its owner is gone from the cancellation on
+                release.set()
+                async with asyncio.timeout(5):
+                    while ours.fileno() != -1:
+                        await asyncio.sleep(0.005)
+            mock_paho.disconnect.assert_not_called()
+        finally:
+            release.set()
+            loop.remove_reader(fd)
+            loop.remove_writer(fd)
+            ours.close()
+            peer.close()
 
     @pytest.mark.asyncio
     async def test_a_client_connects_once(self, mock_hass_with_loop) -> None:
@@ -446,38 +620,50 @@ class TestTuyaMQTTClientConnect:
 
     @pytest.mark.asyncio
     async def test_connection_the_broker_never_confirms_is_closed(
-        self, mock_hass_with_loop, monkeypatch
+        self, monkeypatch
     ) -> None:
         """connect() opened the socket and sent the login; no answer came. The
         attempt fails, so nothing of it may stay: at setup nobody else would
-        close it, and it would later call a coordinator that was thrown away."""
+        close it, and it would later call a coordinator that was thrown away.
+        paho closes the socket once more when it is collected, and tells
+        about it: that reaches nobody either."""
         from custom_components.tuya_peephole import mqtt as mqtt_module
         from custom_components.tuya_peephole.exceptions import TuyaApiError
 
-        monkeypatch.setattr(mqtt_module, "MQTT_CONNECT_TIMEOUT", 0.01)
-        mock_paho = MagicMock()
-        client = mqtt_module.TuyaMQTTClient(mock_hass_with_loop)
+        monkeypatch.setattr(mqtt_module, "MQTT_CONNECT_TIMEOUT", 0.05)
+        loop = asyncio.get_running_loop()
+        hass = MagicMock()
+        hass.loop = loop
+        client = mqtt_module.TuyaMQTTClient(hass)
+        mock_paho, ours, peer = _paho_with_a_socket(client)
         heard: list[str] = []
         client.set_on_connected_callback(lambda: heard.append("connected"))
         client.set_on_disconnected_callback(lambda: heard.append("disconnected"))
-        with (
-            patch(
-                "custom_components.tuya_peephole.mqtt.mqtt.Client",
-                return_value=mock_paho,
-            ),
-            pytest.raises(TuyaApiError, match="timed out"),
-        ):
-            await client.async_connect(
-                broker="broker.example",
-                port=8883,
-                client_id="web_test_msid",
-                username="web_test_msid",
-                password="testpass",
-            )
-        mock_paho.disconnect.assert_called_once()
-        client._on_connect(mock_paho, None, MagicMock(), 0, None)  # a late answer
-        client._on_disconnect(mock_paho, None, MagicMock(), 0, None)
-        assert heard == []
+        try:
+            with (
+                patch(
+                    "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                    return_value=mock_paho,
+                ),
+                pytest.raises(TuyaApiError, match="timed out"),
+            ):
+                await client.async_connect(
+                    broker="broker.example",
+                    port=8883,
+                    client_id="web_test_msid",
+                    username="web_test_msid",
+                    password="testpass",
+                )
+            assert ours.fileno() == -1
+            assert client._misc_task is None
+            mock_paho.disconnect.assert_not_called()
+            client._on_socket_unregister_write(mock_paho, None, ours)
+            client._on_socket_close(mock_paho, None, ours)
+            client._on_connect(mock_paho, None, MagicMock(), 0, None)  # a late answer
+            client._on_disconnect(mock_paho, None, MagicMock(), 0, None)
+            assert heard == []
+        finally:
+            _close_pair(loop, ours, peer)
 
     @pytest.mark.asyncio
     async def test_mqtt_connect_registers_socket_callbacks(
@@ -787,6 +973,30 @@ class TestTuyaMQTTClientCallbacks:
         )
 
         disconnected_cb.assert_not_called()
+
+
+def _paho_with_a_socket(client):
+    """A paho stand-in whose connect() opens a socket the way paho does."""
+    ours, peer = socket.socketpair()
+    paho = MagicMock()
+    paho.socket.return_value = None
+    paho.loop_misc.return_value = 0
+
+    def connect(*args) -> None:
+        paho.socket.return_value = ours
+        client._on_socket_open(paho, None, ours)
+        client._on_socket_register_write(paho, None, ours)
+
+    paho.connect.side_effect = connect
+    return paho, ours, peer
+
+
+def _close_pair(loop, ours, peer) -> None:
+    if ours.fileno() != -1:
+        loop.remove_reader(ours.fileno())
+        loop.remove_writer(ours.fileno())
+    ours.close()
+    peer.close()
 
 
 class TestTuyaMQTTClientSocketThreadSafety:
