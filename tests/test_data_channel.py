@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -274,14 +275,24 @@ async def test_viewer_leaving_stops_the_decoder_and_the_ring_still_fills(call):
         await camera.pc.close()
 
 
-async def test_a_started_session_has_every_real_receiver_guarded(call):
-    """aiortc also closes a connection by itself, when its transports have
-    closed. The decoder threads it stops then must already go through the
-    session's stop, which never waits for them on the event loop."""
+async def test_a_started_session_has_every_real_receiver_guarded(call, monkeypatch):
+    """When the camera goes away aiortc stops the decoder threads and closes
+    the connection by itself. That must already go through the session's
+    stop, which never waits for a decoder on the event loop."""
     thread = "_RTCRtpReceiver__decoder_thread"
     camera = call.camera
     camera.pc.addTrack(_REAL.mediastreams.VideoStreamTrack())
     session = live_session.LiveSession(call.coordinator, datachannel=False)
+    detach = ws._detach_decoder
+    detached: list = []
+
+    def recorded(receiver):
+        found = detach(receiver)
+        callers = {frame.name for frame in traceback.extract_stack()}
+        detached.append((found[0], "_handle_disconnect" in callers))
+        return found
+
+    monkeypatch.setattr(ws, "_detach_decoder", recorded)
     threads: set = set()
     try:
         assert await session.async_start() is True
@@ -291,9 +302,11 @@ async def test_a_started_session_has_every_real_receiver_guarded(call):
         await _until(lambda: getattr(session._receiver, thread) is not None)
         threads = {getattr(receiver, thread) for receiver in receivers} - {None}
 
-        await session._pc.close()  # as aiortc does on its own
+        await camera.pc.close()  # the camera is gone; nothing here is closed by hand
+        await _until(lambda: session._pc.connectionState == "closed")
 
-        assert {found for found, _ in session._detached} == threads
+        # Stopped where aiortc itself stops them, and through the guard
+        assert {found for found, by_aiortc in detached if by_aiortc} == threads
         assert all(getattr(receiver, thread) is None for receiver in receivers)
     finally:
         await session.async_stop()
