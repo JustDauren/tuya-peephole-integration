@@ -274,6 +274,23 @@ class TestAsyncCaptureSnapshot:
         session.async_stop.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("frame", [MagicMock(width=640, height=480), None])
+    async def test_a_snapshot_with_a_picture_comes_between_two_live_sessions(
+        self, mock_recording_coordinator, frame
+    ) -> None:
+        """The session limit is learned from two live sessions in a row that
+        went silent at one age. A snapshot's own session that brought a
+        picture is a session with video between them: the live view is told."""
+        from custom_components.tuya_peephole import snapshot
+
+        coord = mock_recording_coordinator
+        _, patcher = self._patch_session(frame=frame)
+        with patcher, patch.object(snapshot, "frame_to_jpeg", return_value=b"jpeg"):
+            await snapshot.async_capture_snapshot(coord)
+
+        assert coord.live_stream.note_other_video.called is (frame is not None)
+
+    @pytest.mark.asyncio
     async def test_capture_session_fails_to_start(
         self, mock_recording_coordinator
     ) -> None:

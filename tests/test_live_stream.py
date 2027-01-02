@@ -784,3 +784,60 @@ async def test_a_join_that_brought_no_video_does_not_break_the_row(
         assert live._session_limit == pytest.approx(0.6, abs=0.2)
         assert live._limit_candidate is None
     await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_right_after_its_first_packet_breaks_the_row(
+    coordinator, sessions, limits, monkeypatch
+) -> None:
+    """The session after an odd stop got video, and the viewer left before
+    the receive loop had looked at it. It was a session with video all the
+    same: the odd stop is not confirmed by the one after."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    live = coordinator.live_stream
+    with live.open():
+        await _sessions_in_turn(sessions, (0.9,))
+        assert live._limit_candidate == pytest.approx(0.9, abs=0.2)
+        live.on_packet()  # the second session's first RTP packet
+    await _until(lambda: not live.active)
+    with live.open():
+        await _session_count(sessions, 3)
+        await _feed(sessions[2], 0.9)
+        await _session_count(sessions, 4)
+        assert live._session_limit is None
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_stops_at_one_age_are_learned_with_the_packets_seen_first(
+    coordinator, sessions, limits, monkeypatch
+) -> None:
+    """A session's first packet can be seen while the session is still being
+    set up, before the receive loop runs. What the session before left must
+    have been read by then, or no limit would ever be learned."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    live = coordinator.live_stream
+
+    async def start(session) -> bool:
+        session.connected = True
+        live.on_packet()
+        return True
+
+    monkeypatch.setattr(_FakeSession, "async_start", start)
+    with live.open():
+        await _sessions_in_turn(sessions, (0.9, 0.9))
+        assert live._session_limit == pytest.approx(0.9, abs=0.2)
+    await live.async_shutdown()
+
+
+def test_video_of_another_session_breaks_the_row(coordinator) -> None:
+    """A snapshot's own session brought a picture after a live session went
+    silent: the next silent end does not confirm that one."""
+    live = coordinator.live_stream
+    live._note_silent_end(75.0, None)
+    live.note_other_video()
+    live._note_silent_end(80.0, live._limit_candidate)
+    assert live._session_limit is None
+    assert live._limit_candidate == 80.0

@@ -276,6 +276,17 @@ class LiveStream:
         delivery = self._delivery
         if delivery is not None and delivery.first_packet is None:
             delivery.first_packet = asyncio.get_running_loop().time()
+            # A session with video, even if it ends before the receive loop
+            # has looked: what the one before it left was read at its start
+            self._limit_candidate = None
+
+    def note_other_video(self) -> None:
+        """A session that is not the live view's (a snapshot's) brought video.
+
+        It came between two live sessions: the silent end before it is not
+        one that the next silent end can confirm as the camera's limit.
+        """
+        self._limit_candidate = None
 
     def on_unit(self, unit: AccessUnit) -> None:
         """Fan out encoded video from the receiver on the event loop."""
@@ -626,6 +637,10 @@ class LiveStream:
         session = None
         started = None
         delivery = self._delivery = _Delivery(loop.time())
+        # The age at which the session with video before this one went
+        # silent; this session confirms it or it is forgotten. Read before
+        # the first packet can arrive.
+        previous = self._limit_candidate
         self._busy = False
         self._reconnect = False
         try:
@@ -649,7 +664,7 @@ class LiveStream:
                 delivery.ended = "no stream"
                 return False, session.connected
             started = loop.time()
-            delivered = await self._async_receive(session, first, wake)
+            delivered = await self._async_receive(session, first, wake, previous)
             return delivered, session.connected
         finally:
             self._session = None
@@ -737,7 +752,11 @@ class LiveStream:
         self._coordinator.async_update_listeners()
 
     async def _async_receive(
-        self, session: LiveSession, first: bool, wake: asyncio.Task[bool]
+        self,
+        session: LiveSession,
+        first: bool,
+        wake: asyncio.Task[bool],
+        previous: float | None,
     ) -> bool:
         """Monitor encoded picture and packet progress, with JPEGs on demand."""
         silence = (
@@ -752,9 +771,6 @@ class LiveStream:
         packets = 0
         last_packet = last_frame = loop.time()
         first_video: float | None = None
-        # The age at which the session with video before this one went
-        # silent; this session confirms it or it is forgotten.
-        previous = self._limit_candidate
         was_awake = delivered = False
         while not session.ended:
             if self._reconnect:

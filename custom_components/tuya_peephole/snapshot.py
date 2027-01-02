@@ -230,6 +230,7 @@ async def _async_capture_from_stream(
             finally:
                 await session.async_stop()
             if frame is not None:
+                coordinator.live_stream.note_other_video()
                 break
             _LOGGER.debug(
                 "Snapshot: no video frame (attempt %d of %d, relays: %s)",
