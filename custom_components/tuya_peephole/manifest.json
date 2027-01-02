@@ -1,7 +1,7 @@
 {
   "domain": "tuya_peephole",
   "name": "Tuya Peephole Camera",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "codeowners": ["@JustDauren"],
   "config_flow": true,
   "dependencies": [],
