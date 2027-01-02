@@ -871,3 +871,39 @@ async def test_data_channel_is_not_tried_unless_chosen(coord, monkeypatch):
     assert _ways(coord) == ["track"] * 6
     assert live._way_failures == 0 and not live.prefers_channel
     await live.async_shutdown()
+
+
+# ------------------------------------------------- the camera's session limit
+
+
+async def test_standby_takes_silence_at_the_learned_limit_for_the_end(
+    coord, monkeypatch
+):
+    """Standby on a peephole that stops sending after the same time in every
+    session: the first stop is waited out, the ones after it are not."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 2.0)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_MIN", 0.3)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_WINDOW", 0.25)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_SILENCE_TIMEOUT", 0.2)
+    await _standby(coord)
+    loop = asyncio.get_running_loop()
+
+    async def run(session, video, until) -> float:
+        """Pictures for a while, then nothing; return the wait that followed."""
+        end = loop.time() + video
+        async with asyncio.timeout(5):
+            while not until():
+                if loop.time() < end:
+                    session.send(0)
+                else:
+                    session.frames.put_nowait(None)  # the receive loop's tick
+                await asyncio.sleep(0.005)
+        return loop.time() - end
+
+    first = await run(coord.sessions[0], 0.6, lambda: len(coord.sessions) == 2)
+    second = await run(coord.sessions[1], 0.6, lambda: len(coord.sessions) == 3)
+    assert first >= 2.0
+    assert second < 1.0
+    assert "as before" not in coord.sessions[0].report_extra()
+    assert coord.sessions[1].report_extra().endswith("of video, as before")
+    await coord.live_stream.async_shutdown()

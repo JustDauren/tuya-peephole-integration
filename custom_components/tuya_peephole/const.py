@@ -106,5 +106,14 @@ LIVE_FIRST_SILENCE_TIMEOUT = 8
 # does ~2 minutes after each wake, even while streaming. Not at once: a link
 # change reported by Tuya only suggests that it sleeps.
 LIVE_ASLEEP_SILENCE_TIMEOUT = 3
+# A battery peephole ends every session after the same time (about six
+# minutes of video) by no longer sending, without a word. A session that
+# went silent after at least LIVE_LIMIT_MIN seconds of video sets the
+# limit; silence within LIVE_LIMIT_WINDOW of that age is then taken for the
+# end after LIVE_LIMIT_SILENCE_TIMEOUT. Pauses at any other age are waited
+# out as before, and a session that ends at another age sets a new limit.
+LIVE_LIMIT_MIN = 60
+LIVE_LIMIT_WINDOW = 10
+LIVE_LIMIT_SILENCE_TIMEOUT = 3
 # How long a stream opened on motion waits for a viewer (optional feature)
 MOTION_STREAM_DURATION = 60  # seconds

@@ -14,6 +14,9 @@ from .const import (
     LIVE_ATTEMPTS,
     LIVE_FIRST_SILENCE_TIMEOUT,
     LIVE_IDLE_TIMEOUT,
+    LIVE_LIMIT_MIN,
+    LIVE_LIMIT_SILENCE_TIMEOUT,
+    LIVE_LIMIT_WINDOW,
     LIVE_SILENCE_TIMEOUT,
     SNAPSHOT_NO_FRAME_TIMEOUT,
     SNAPSHOT_RELAY_SILENCE_TIMEOUT,
@@ -185,6 +188,8 @@ class LiveStream:
         self.last_result: str | None = None
         self.keyframe_interval: float | None = None
         self._video_seconds = 0.0  # how long the last connection gave pictures
+        # Seconds of video after which the camera ended a session by itself
+        self._session_limit: float | None = None
         self._busy = False  # the camera refused the last call as too early
         self._transport = DEFAULT_VIDEO_TRANSPORT
         self._use_channel = False  # what "auto" asks for next
@@ -717,6 +722,7 @@ class LiveStream:
         loop = asyncio.get_running_loop()
         packets = 0
         last_packet = last_frame = loop.time()
+        first_video: float | None = None
         was_awake = delivered = False
         while not session.ended:
             if self._reconnect:
@@ -741,14 +747,26 @@ class LiveStream:
                     self._notify()
                 delivered = True
                 last_packet = last_frame = loop.time()
+                if first_video is None:
+                    first_video = last_packet
                 continue
             now = loop.time()
             count = await session.async_video_packets()
             if count != packets:
                 packets, last_packet = count, now
             self._report_video(now)
-            if was_awake and not self._camera_awake:
+            if first_video is None and (packets or delivered):
+                first_video = last_packet
+            video_age = 0.0 if first_video is None else last_packet - first_video
+            limit = self._session_limit
+            at_limit = (
+                limit is not None and abs(video_age - limit) <= LIVE_LIMIT_WINDOW
+            )
+            asleep = was_awake and not self._camera_awake
+            if asleep:
                 max_silence = LIVE_ASLEEP_SILENCE_TIMEOUT
+            elif at_limit:
+                max_silence = LIVE_LIMIT_SILENCE_TIMEOUT
             elif packets or delivered:
                 max_silence = silence
             else:
@@ -758,12 +776,19 @@ class LiveStream:
                 or now - last_frame >= SNAPSHOT_NO_FRAME_TIMEOUT
             ):
                 _LOGGER.debug("Live view: video stopped, reconnecting")
+                silent = now - last_packet >= max_silence
                 if self._delivery is not None:
                     self._delivery.ended = (
                         f"no packet for {now - last_packet:.0f} s"
-                        if now - last_packet >= max_silence
+                        if silent
                         else f"no complete picture for {now - last_frame:.0f} s"
                     )
+                    if silent and at_limit:
+                        self._delivery.ended += (
+                            f" after {video_age:.0f} s of video, as before"
+                        )
+                if silent and not asleep and video_age >= LIVE_LIMIT_MIN:
+                    self._session_limit = video_age
                 break
         else:
             if self._delivery is not None:

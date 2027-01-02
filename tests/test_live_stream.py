@@ -632,3 +632,91 @@ async def test_unusable_early_config_is_dropped(
         coord._config_requested -= 61
     await coord.async_prepare_webrtc_config()
     assert coord.api.invalidate_cache.call_count == 2
+
+
+async def _feed(session, seconds) -> None:
+    """Keep a fake session delivering pictures for a while.
+
+    Faster than the fake session's wait for a picture, as a real camera is:
+    while video flows the receive loop never finds itself without one.
+    """
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while loop.time() < end:
+        session.frames.put_nowait("f")
+        await asyncio.sleep(0.004)
+
+
+@pytest.fixture
+def limits(monkeypatch):
+    """A long general silence timeout and a short one at the learned limit.
+
+    Real time, so the steps are far apart: a stall of the event loop has to
+    last 0.2 s to be mistaken for the camera's stop, and the ages compared
+    differ by more than twice the window.
+    """
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 2.0)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 2.0)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_MIN", 0.3)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_WINDOW", 0.25)
+    monkeypatch.setattr(ls, "LIVE_LIMIT_SILENCE_TIMEOUT", 0.2)
+
+
+async def _session_count(sessions, count) -> None:
+    """Wait for a session to be opened; the general timeout is 2 s here."""
+    async with asyncio.timeout(5):
+        while len(sessions) != count:
+            await asyncio.sleep(0.005)
+
+
+async def _learn_limit(sessions, seconds) -> None:
+    """Let the first session deliver for a while and go silent for good."""
+    await _session_count(sessions, 1)
+    await _feed(sessions[0], seconds)
+    await _session_count(sessions, 2)
+
+
+@pytest.mark.asyncio
+async def test_silence_at_the_learned_session_limit_is_not_waited_out(
+    coordinator, sessions, limits
+) -> None:
+    """A battery peephole stops sending after the same time in every session,
+    without a word. Once that has been seen, the next stop at that age is
+    taken for what it is instead of waiting out the general silence timeout."""
+    loop = asyncio.get_running_loop()
+    with coordinator.live_stream.open():
+        await _learn_limit(sessions, 0.6)
+        await _feed(sessions[1], 0.6)
+        stopped_sending = loop.time()
+        await _session_count(sessions, 3)
+        assert loop.time() - stopped_sending < 1.0
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pause_long_before_the_learned_limit_is_waited_out(
+    coordinator, sessions, limits
+) -> None:
+    """Away from the learned limit a pause is still a pause (weak Wi-Fi)."""
+    with coordinator.live_stream.open():
+        await _learn_limit(sessions, 0.6)
+        await _feed(sessions[1], 0.1)
+        await asyncio.sleep(0.6)
+        assert len(sessions) == 2
+        assert not sessions[1].stopped
+    await coordinator.live_stream.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_session_that_outlives_the_limit_is_not_cut_after_it(
+    coordinator, sessions, limits
+) -> None:
+    """On other power the camera may not end its sessions at all: a pause
+    long after the learned limit is waited out like any other."""
+    with coordinator.live_stream.open():
+        await _learn_limit(sessions, 0.6)
+        await _feed(sessions[1], 1.2)
+        await asyncio.sleep(0.6)
+        assert len(sessions) == 2
+        assert not sessions[1].stopped
+    await coordinator.live_stream.async_shutdown()
