@@ -40,6 +40,9 @@ CONF_VIDEO_TRANSPORT = "video_transport"
 VIDEO_TRANSPORTS = ("track", "auto", "data_channel")
 DEFAULT_VIDEO_TRANSPORT = VIDEO_TRANSPORTS[0]
 DEFAULT_PREROLL_SECONDS = 15
+# The MQTT broker's certificate is verified. Some Tuya brokers (m2.* hosts)
+# present a self-signed one; for those the owner can turn verification off.
+CONF_UNVERIFIED_MQTT = "allow_unverified_mqtt"
 
 # Clip recording
 SERVICE_RECORD_CLIP = "record_clip"

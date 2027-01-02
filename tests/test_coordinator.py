@@ -482,6 +482,35 @@ class TestCoordinatorReconnect:
         assert coordinator._reconnect_task is None
 
 
+class TestCoordinatorMqttCertificate:
+    """Every MQTT client the coordinator creates follows the setting."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("verify", [True, False])
+    async def test_connect_creates_the_client_with_the_setting(
+        self, mock_hass_with_loop, verify
+    ) -> None:
+        mock_api = MagicMock()
+        mock_api.async_get_mqtt_config = AsyncMock(
+            return_value={"msid": "msid", "password": "secret"}
+        )
+        mock_api.mqtt_url = "broker.example"
+        coordinator = _make_coordinator(mock_hass_with_loop, mock_api=mock_api)
+        assert coordinator.verify_mqtt_tls is True  # unless told otherwise
+        coordinator.verify_mqtt_tls = verify
+        client = _make_mock_mqtt_client(is_connected=True)
+        client.async_connect = AsyncMock()
+
+        with patch(
+            "custom_components.tuya_peephole.coordinator.TuyaMQTTClient",
+            return_value=client,
+        ) as created:
+            await coordinator.async_connect_mqtt()
+
+        created.assert_called_once_with(mock_hass_with_loop, verify_tls=verify)
+        client.async_connect.assert_awaited_once()
+
+
 class TestCoordinatorTeardown:
     """Test coordinator teardown."""
 

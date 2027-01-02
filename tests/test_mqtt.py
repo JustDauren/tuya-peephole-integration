@@ -54,7 +54,7 @@ class TestTuyaMQTTClientConnect:
     async def test_mqtt_connect_sets_tls_context(
         self, mock_hass_with_loop
     ) -> None:
-        """[MQTT-01] Connect sets TLS context with check_hostname=False and CERT_NONE."""
+        """[MQTT-01] The broker's certificate and name are verified by default."""
         from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
 
         mock_paho = MagicMock()
@@ -75,8 +75,86 @@ class TestTuyaMQTTClientConnect:
         mock_paho.tls_set_context.assert_called_once()
         ssl_ctx = mock_paho.tls_set_context.call_args[0][0]
         assert isinstance(ssl_ctx, ssl.SSLContext)
+        assert ssl_ctx.check_hostname is True
+        assert ssl_ctx.verify_mode == ssl.CERT_REQUIRED
+        # Home Assistant's cached context (nothing is read from disk on the
+        # event loop), and the one without HTTP's ALPN offer
+        from homeassistant.util.ssl import client_context
+
+        assert ssl_ctx is client_context()
+
+    @pytest.mark.asyncio
+    async def test_mqtt_connect_can_accept_an_unverified_certificate(
+        self, mock_hass_with_loop
+    ) -> None:
+        """Some Tuya brokers use a self-signed certificate: an explicit choice."""
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
+
+        mock_paho = MagicMock()
+        client = TuyaMQTTClient(mock_hass_with_loop, verify_tls=False)
+        client._connected = MagicMock()
+        client._connected.wait = AsyncMock()
+
+        with patch("custom_components.tuya_peephole.mqtt.mqtt.Client", return_value=mock_paho):
+            await client.async_connect(
+                broker="m2-eu.iot334.com",
+                port=8883,
+                client_id="web_test_msid",
+                username="web_test_msid",
+                password="testpass",
+            )
+
+        ssl_ctx = mock_paho.tls_set_context.call_args[0][0]
         assert ssl_ctx.check_hostname is False
         assert ssl_ctx.verify_mode == ssl.CERT_NONE
+
+    @pytest.mark.asyncio
+    async def test_unverifiable_certificate_is_reported_once_and_not_worked_around(
+        self, mock_hass_with_loop, monkeypatch, caplog
+    ) -> None:
+        """Whoever intercepts the connection shows a certificate that does not
+        verify. Falling back to an unverified connection would let them in."""
+        import logging
+
+        from custom_components.tuya_peephole import mqtt as mqtt_module
+        from custom_components.tuya_peephole.exceptions import TuyaApiError
+
+        monkeypatch.setattr(mqtt_module, "_CERTIFICATE_REPORTED", set())
+        broker = "m2-eu.iot334.com"
+        error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        error.verify_code = 18
+        error.verify_message = f"self-signed certificate for {broker}"
+        contexts = []
+        with caplog.at_level(logging.DEBUG, logger=mqtt_module.__name__):
+            for _ in range(2):
+                mock_paho = MagicMock()
+                mock_paho.connect.side_effect = error
+                client = mqtt_module.TuyaMQTTClient(mock_hass_with_loop)
+                with (
+                    patch(
+                        "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                        return_value=mock_paho,
+                    ),
+                    pytest.raises(TuyaApiError) as raised,
+                ):
+                    await client.async_connect(
+                        broker=broker,
+                        port=8883,
+                        client_id="web_test_msid",
+                        username="web_test_msid",
+                        password="testpass",
+                    )
+                assert broker not in str(raised.value)
+                assert mock_paho.connect.call_count == 1  # no second try
+                contexts.append(mock_paho.tls_set_context.call_args[0][0])
+
+        assert all(ctx.verify_mode == ssl.CERT_REQUIRED for ctx in contexts)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        text = warnings[0].getMessage()
+        assert "self-signed certificate" in text
+        assert "Accept an unverified MQTT broker certificate" in text
+        assert broker not in text
 
     @pytest.mark.asyncio
     async def test_mqtt_connect_sets_credentials(

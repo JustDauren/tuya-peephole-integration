@@ -26,6 +26,7 @@ from .const import (
     CONF_REGION,
     CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    CONF_UNVERIFIED_MQTT,
     CONF_VIDEO_TRANSPORT,
     DEFAULT_PREROLL_SECONDS,
     DEFAULT_VIDEO_TRANSPORT,
@@ -312,6 +313,10 @@ class TuyaPeepholeOptionsFlow(OptionsFlow):
                             CONF_VIDEO_TRANSPORT, DEFAULT_VIDEO_TRANSPORT
                         ),
                     ): vol.In(VIDEO_TRANSPORTS),
+                    vol.Required(
+                        CONF_UNVERIFIED_MQTT,
+                        default=options.get(CONF_UNVERIFIED_MQTT, False),
+                    ): bool,
                 }
             ),
         )

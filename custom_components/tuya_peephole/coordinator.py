@@ -119,6 +119,8 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Open the stream on motion, before anyone asks for it (option)
         self.stream_on_motion = False
+        # Set from the options before the first connection
+        self.verify_mqtt_tls = True
 
         # MQTT reconnection (paho only auto-reconnects inside loop_forever,
         # which the asyncio socket-callback integration does not use)
@@ -150,7 +152,9 @@ class TuyaPeepholeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         mqtt_password = mqtt_config["password"]
         broker = self.api.mqtt_url
 
-        self.mqtt_client = TuyaMQTTClient(self.hass)
+        self.mqtt_client = TuyaMQTTClient(
+            self.hass, verify_tls=self.verify_mqtt_tls
+        )
         self.mqtt_client.set_message_callback(self._handle_mqtt_message)
         self.mqtt_client.set_on_connected_callback(self._handle_mqtt_connected)
         self.mqtt_client.set_on_disconnected_callback(

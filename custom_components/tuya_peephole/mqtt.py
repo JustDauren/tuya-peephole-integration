@@ -15,12 +15,17 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 from homeassistant.core import HomeAssistant
+from homeassistant.util.ssl import client_context
 
 from .const import MQTT_CONNECT_TIMEOUT, MQTT_KEEPALIVE
 from .exceptions import TuyaApiError
 from .models import TuyaMQTTMessage
 
 _LOGGER = logging.getLogger(__name__)
+
+# A certificate that does not verify is reported once per run: setup and the
+# reconnect loop both try again.
+_CERTIFICATE_REPORTED: set[str] = set()
 
 
 class TuyaMQTTClient:
@@ -30,19 +35,23 @@ class TuyaMQTTClient:
     (add_reader/add_writer), avoiding background threads. Uses paho-mqtt
     CallbackAPIVersion.VERSION2 for modern callback signatures.
 
-    The client connects to Tuya's MQTT broker over TLS with certificate
-    verification disabled (required for Tuya's broker). Automatic
-    reconnection is handled by paho's built-in reconnect_delay_set with
-    exponential backoff.
+    The client connects to Tuya's MQTT broker over TLS and verifies the
+    broker's certificate and name. verify_tls=False, for a broker with a
+    self-signed certificate, is the owner's explicit choice and never a
+    fallback. Automatic reconnection is handled by paho's built-in
+    reconnect_delay_set with exponential backoff.
     """
 
-    def __init__(self, hass: HomeAssistant) -> None:
+    def __init__(self, hass: HomeAssistant, verify_tls: bool = True) -> None:
         """Initialize the MQTT client.
 
         Args:
             hass: Home Assistant instance for event loop access.
+            verify_tls: Verify the broker's certificate and name. False only
+                by the owner's choice, for a broker with a self-signed one.
         """
         self._hass = hass
+        self._verify_tls = verify_tls
         self._loop = hass.loop
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -244,12 +253,20 @@ class TuyaMQTTClient:
         )
         self._client.username_pw_set(username, password)
 
-        # Configure TLS (Tuya broker requires CERT_NONE)
-        # Use SSLContext directly — avoid ssl.create_default_context() which
-        # does blocking disk I/O (loads system certs) and triggers HA detector
-        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
+        # Configure TLS. This connection carries the account's MQTT login,
+        # the wake packet and the WebRTC signaling (the keys the video is
+        # encrypted with), so the broker must be the real one.
+        if self._verify_tls:
+            # Home Assistant's own context, built once at startup:
+            # ssl.create_default_context() here would read the certificate
+            # store from disk on the event loop. client_context() rather
+            # than get_default_context(): that one is for HTTP and offers
+            # ALPN "http/1.1", which an MQTT broker may refuse.
+            ssl_ctx = client_context()
+        else:
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
         self._client.tls_set_context(ssl_ctx)
 
         # Register socket callbacks (AsyncioHelper pattern)
@@ -273,6 +290,25 @@ class TuyaMQTTClient:
             await self._hass.async_add_executor_job(
                 self._client.connect, broker, port, MQTT_KEEPALIVE
             )
+        except ssl.SSLCertVerificationError as err:
+            # No second try without verification: whoever intercepts the
+            # connection shows exactly such a certificate.
+            reason = (err.verify_message or "certificate verify failed").replace(
+                broker, "the broker"
+            )
+            if not _CERTIFICATE_REPORTED:
+                _CERTIFICATE_REPORTED.add("mqtt")
+                _LOGGER.warning(
+                    "The certificate of Tuya's MQTT broker could not be "
+                    "verified (%s), so no connection was made. Some Tuya "
+                    "brokers use a self-signed certificate: if that is the "
+                    'case here, turn on "Accept an unverified MQTT broker '
+                    "certificate\" in the integration's options",
+                    reason,
+                )
+            raise TuyaApiError(
+                f"MQTT broker certificate could not be verified: {reason}"
+            ) from err
         except OSError as err:
             raise TuyaApiError(
                 f"MQTT connection to {broker}:{port} failed: {err}"

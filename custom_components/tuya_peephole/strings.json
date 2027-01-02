@@ -59,13 +59,15 @@
           "stream_on_motion": "Open the video stream on motion",
           "standby_stream": "Keep the stream open continuously",
           "preroll_seconds": "Pre-roll buffer (seconds)",
-          "video_transport": "How to ask the camera for video"
+          "video_transport": "How to ask the camera for video",
+          "allow_unverified_mqtt": "Accept an unverified MQTT broker certificate"
         },
         "data_description": {
           "stream_on_motion": "Live view and snapshots start sooner after motion. Uses more battery: the stream stays open for up to a minute after each motion event.",
           "standby_stream": "Keep the camera awake and reconnect when it sleeps. Use continuous power to avoid draining the battery.",
           "preroll_seconds": "Keep recent video in memory while streaming to include in clips. Set to 0 to disable pre-roll.",
-          "video_transport": "track asks on the video track only, data_channel through the camera's media data channel only; choosing the other one ends the open connection. auto starts with the video track, tries the data channel after two calls in a row without pictures and stays with the one that delivers."
+          "video_transport": "track asks on the video track only, data_channel through the camera's media data channel only; choosing the other one ends the open connection. auto starts with the video track, tries the data channel after two calls in a row without pictures and stays with the one that delivers.",
+          "allow_unverified_mqtt": "Leave off: the connection to Tuya's MQTT broker is then made only if the broker's certificate is valid. Some Tuya brokers use a self-signed certificate. Turn this on only if the log says the certificate could not be verified and you accept that this connection can then be intercepted. Takes effect on reload; a running integration reloads itself."
         }
       }
     }

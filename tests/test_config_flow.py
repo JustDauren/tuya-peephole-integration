@@ -276,6 +276,7 @@ class TestOptionsFlow:
             "standby_stream": False,
             "preroll_seconds": 15,
             "video_transport": "track",
+            "allow_unverified_mqtt": False,
         }
 
         updated = {
@@ -283,6 +284,7 @@ class TestOptionsFlow:
             "standby_stream": True,
             "preroll_seconds": 60,
             "video_transport": "data_channel",
+            "allow_unverified_mqtt": True,
         }
         result = await flow.async_step_init(form["data_schema"](updated))
         assert result["type"] == "create_entry"
@@ -296,6 +298,7 @@ class TestOptionsFlow:
         assert schema({}) == {
             "stream_on_motion": False,
             "video_transport": "track",
+            "allow_unverified_mqtt": False,
             **entry.options,
         }
         with pytest.raises(vol.Invalid):
@@ -310,11 +313,12 @@ class TestOptionsFlow:
     async def test_change_applies_without_reload(self) -> None:
         from custom_components.tuya_peephole import _async_options_updated
 
-        coordinator = MagicMock(stream_on_motion=False)
+        coordinator = MagicMock(stream_on_motion=False, verify_mqtt_tls=True)
         hass = MagicMock(data={DOMAIN: {"id": coordinator}})
         entry = MagicMock(entry_id="id", options={"stream_on_motion": True})
         await _async_options_updated(hass, entry)
         assert coordinator.stream_on_motion is True
+        hass.config_entries.async_schedule_reload.assert_not_called()
         coordinator.live_stream.configure.assert_called_once_with(False, 15, "track")
         entry.options = {
             "standby_stream": True,

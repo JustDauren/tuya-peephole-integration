@@ -89,6 +89,67 @@ class TestAsyncSetupEntry:
         mock_api.async_login.assert_awaited_once()
         mock_coord.async_config_entry_first_refresh.assert_awaited_once()
         mock_coord.live_stream.configure.assert_called_once_with(True, 0, "track")
+        mock_hass.config_entries.async_schedule_reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("accept", "verify"), [(False, True), (True, False)])
+    async def test_setup_entry_tells_the_coordinator_whether_to_verify_mqtt(
+        self, mock_hass: MagicMock, mock_config_entry: object, accept, verify
+    ) -> None:
+        """The broker's certificate is verified unless the owner said otherwise,
+        and that is settled before the first connection."""
+        setup_entry = _get_setup_entry()
+        mock_api = MagicMock()
+        mock_api.async_login = AsyncMock(return_value={"sid": "test_sid"})
+        mock_coord = _make_mock_coordinator()
+        seen = []
+        mock_coord.async_connect_mqtt.side_effect = lambda: seen.append(
+            mock_coord.verify_mqtt_tls
+        )
+        mock_config_entry.options = {"allow_unverified_mqtt": accept} if accept else {}
+
+        with (
+            patch(
+                "custom_components.tuya_peephole.async_create_clientsession",
+                return_value=MagicMock(),
+            ),
+            patch("custom_components.tuya_peephole.TuyaSmartAPI", return_value=mock_api),
+            patch(
+                "custom_components.tuya_peephole.TuyaPeepholeCoordinator",
+                return_value=mock_coord,
+            ),
+            patch(
+                "custom_components.tuya_peephole.async_track_time_interval",
+                return_value=MagicMock(),
+            ),
+        ):
+            assert await setup_entry(mock_hass, mock_config_entry) is True
+
+        assert seen == [verify]
+        mock_hass.config_entries.async_schedule_reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_changing_the_mqtt_certificate_option_starts_the_entry_over(
+        self, mock_hass: MagicMock, mock_config_entry: object
+    ) -> None:
+        """It applies to the connection, which is made at setup."""
+        from custom_components.tuya_peephole import _async_options_updated
+
+        mock_coord = _make_mock_coordinator()
+        mock_coord.verify_mqtt_tls = True
+        mock_hass.data[DOMAIN] = {mock_config_entry.entry_id: mock_coord}
+
+        mock_config_entry.options = {"standby_stream": True}
+        await _async_options_updated(mock_hass, mock_config_entry)
+        mock_hass.config_entries.async_schedule_reload.assert_not_called()
+        mock_coord.live_stream.configure.assert_called_once()
+
+        mock_config_entry.options = {"allow_unverified_mqtt": True}
+        await _async_options_updated(mock_hass, mock_config_entry)
+        mock_hass.config_entries.async_schedule_reload.assert_called_once_with(
+            mock_config_entry.entry_id
+        )
+        mock_coord.live_stream.configure.assert_called_once()  # not again
 
     @pytest.mark.asyncio
     async def test_setup_entry_registers_token_refresh(

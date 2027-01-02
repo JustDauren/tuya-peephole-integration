@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import sys
 import types
 from datetime import UTC, datetime
@@ -527,6 +528,19 @@ _ha_util_dt.utc_from_timestamp = lambda ts: datetime.fromtimestamp(ts, tz=UTC)  
 _ha_util.dt = _ha_util_dt  # type: ignore[attr-defined]
 sys.modules["homeassistant.util"] = _ha_util
 sys.modules["homeassistant.util.dt"] = _ha_util_dt
+
+# homeassistant.util.ssl: the verifying client context Home Assistant builds
+# once at startup.
+_ha_util_ssl = types.ModuleType("homeassistant.util.ssl")
+# get_default_context() is for HTTP: it offers ALPN "http/1.1".
+# client_context() offers none.
+_DEFAULT_TLS_CONTEXT = ssl.create_default_context()
+_DEFAULT_TLS_CONTEXT.set_alpn_protocols(["http/1.1"])
+_CLIENT_TLS_CONTEXT = ssl.create_default_context()
+_ha_util_ssl.get_default_context = lambda: _DEFAULT_TLS_CONTEXT  # type: ignore[attr-defined]
+_ha_util_ssl.client_context = lambda: _CLIENT_TLS_CONTEXT  # type: ignore[attr-defined]
+_ha_util.ssl = _ha_util_ssl  # type: ignore[attr-defined]
+sys.modules["homeassistant.util.ssl"] = _ha_util_ssl
 
 # ---------------------------------------------------------------------------
 # Mock aiortc module hierarchy for Phase 5 recording tests.

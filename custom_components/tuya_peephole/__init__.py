@@ -34,6 +34,7 @@ from .const import (
     CONF_REGION,
     CONF_STANDBY_STREAM,
     CONF_STREAM_ON_MOTION,
+    CONF_UNVERIFIED_MQTT,
     CONF_VIDEO_TRANSPORT,
     DEFAULT_PREROLL_SECONDS,
     DEFAULT_VIDEO_TRANSPORT,
@@ -168,6 +169,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = TuyaPeepholeCoordinator(
         hass, api, entry.data[CONF_DEVICE_ID], entry.data[CONF_LOCAL_KEY]
     )
+    coordinator.verify_mqtt_tls = not entry.options.get(CONF_UNVERIFIED_MQTT, False)
 
     # Connect MQTT explicitly (don't rely on _async_setup being called by DUC)
     try:
@@ -211,6 +213,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Apply initial or updated options without reloading the entry."""
     coordinator: TuyaPeepholeCoordinator = hass.data[DOMAIN][entry.entry_id]
+    verify = not entry.options.get(CONF_UNVERIFIED_MQTT, False)
+    if coordinator.verify_mqtt_tls != verify:
+        # It applies to the MQTT connection, which is made at setup
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+        return
     coordinator.stream_on_motion = entry.options.get(CONF_STREAM_ON_MOTION, False)
     coordinator.live_stream.configure(
         entry.options.get(CONF_STANDBY_STREAM, False),
