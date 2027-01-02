@@ -274,6 +274,33 @@ async def test_viewer_leaving_stops_the_decoder_and_the_ring_still_fills(call):
         await camera.pc.close()
 
 
+async def test_a_started_session_has_every_real_receiver_guarded(call):
+    """aiortc also closes a connection by itself, when its transports have
+    closed. The decoder threads it stops then must already go through the
+    session's stop, which never waits for them on the event loop."""
+    thread = "_RTCRtpReceiver__decoder_thread"
+    camera = call.camera
+    camera.pc.addTrack(_REAL.mediastreams.VideoStreamTrack())
+    session = live_session.LiveSession(call.coordinator, datachannel=False)
+    threads: set = set()
+    try:
+        assert await session.async_start() is True
+        receivers = [t.receiver for t in session._pc.getTransceivers()]
+        assert receivers
+        assert all(ws._STOP_DECODER in vars(receiver) for receiver in receivers)
+        await _until(lambda: getattr(session._receiver, thread) is not None)
+        threads = {getattr(receiver, thread) for receiver in receivers} - {None}
+
+        await session._pc.close()  # as aiortc does on its own
+
+        assert {found for found, _ in session._detached} == threads
+        assert all(getattr(receiver, thread) is None for receiver in receivers)
+    finally:
+        await session.async_stop()
+        await camera.pc.close()
+    assert threads and not any(found.is_alive() for found in threads)
+
+
 async def test_camera_that_hangs_up_instead_of_answering(call, caplog):
     caplog.set_level(logging.INFO, logger="custom_components.tuya_peephole")
     call.coordinator.mqtt_client.answers = False
