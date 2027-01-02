@@ -1256,12 +1256,23 @@ class ServerWebRTCSession:
         if self._stop_task is None:
             self._stopped = True
             self._stop_task = asyncio.create_task(self._async_close())
-        try:
-            await asyncio.shield(self._stop_task)
-        except asyncio.CancelledError:
-            # The owner must keep camera_lock until the peer really closed.
-            await self._stop_task
-            raise
+        task = self._stop_task
+        cancelled = False
+        while not task.done():
+            try:
+                # wait() neither cancels the task with its waiter nor
+                # raises what the task raised
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                # The owner must keep camera_lock until the peer really
+                # closed, and a second cancellation must not cut the close
+                # short with the transports half closed.
+                cancelled = True
+        if cancelled:
+            if not task.cancelled():
+                task.exception()  # looked at, so not reported as unseen
+            raise asyncio.CancelledError
+        task.result()
 
     def _route(self) -> str:
         """Kind of route the media takes: candidate types, never addresses."""

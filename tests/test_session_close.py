@@ -395,3 +395,68 @@ def test_a_known_aiortc_is_not_reported(monkeypatch, caplog) -> None:
     getattr(receiver, _STOP)()
     receiver.thread.join(2)
     assert not receiver.thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancel_does_not_break_off_the_close(
+    mock_recording_coordinator,
+) -> None:
+    """The owner of a session is cancelled while it waits for the close, and
+    then once more (an unload during a timeout). The close still runs to its
+    end: cut short, it would leave the transports half closed."""
+    mock_recording_coordinator.mqtt_client = None
+    session = SnapshotSession(mock_recording_coordinator)
+    release = asyncio.Event()
+    closed = []
+
+    async def close() -> None:
+        await release.wait()
+        closed.append(True)
+
+    session._async_close = close
+    owner = asyncio.create_task(session.async_stop())
+    await asyncio.sleep(0.01)
+    for _ in range(2):
+        owner.cancel()
+        await asyncio.sleep(0.01)
+    assert not owner.done()  # it holds on until the close is over
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_owner_is_cancelled_even_if_the_close_then_fails(
+    mock_recording_coordinator,
+) -> None:
+    """Whoever was cancelled must end as cancelled, not with an error of the
+    close it waited for, and that error must not surface in the log as one
+    nobody looked at."""
+    mock_recording_coordinator.mqtt_client = None
+    session = SnapshotSession(mock_recording_coordinator)
+    release = asyncio.Event()
+    logged: list = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: logged.append(context))
+
+    async def close() -> None:
+        await release.wait()
+        raise RuntimeError("close failed")
+
+    session._async_close = close
+    try:
+        owner = asyncio.create_task(session.async_stop())
+        await asyncio.sleep(0.01)
+        owner.cancel()
+        await asyncio.sleep(0.01)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        await asyncio.sleep(0.01)
+        # One that was not cancelled still learns that the close failed
+        with pytest.raises(RuntimeError):
+            await session.async_stop()
+    finally:
+        loop.set_exception_handler(None)
+    assert logged == []
