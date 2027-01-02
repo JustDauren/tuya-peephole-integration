@@ -43,6 +43,15 @@ class SnapshotSession(ServerWebRTCSession):
         self._frame_ready = asyncio.Event()
         self._latest_frame: Any = None  # av.VideoFrame
         self._reader_task: asyncio.Task[None] | None = None
+        self._first_decoded: float | None = None  # loop time
+        self.report_extra = self._picture_text
+
+    def _picture_text(self) -> str:
+        """Tell a decoder that was late from a camera that sent nothing."""
+        if self._first_decoded is None:
+            return "no picture decoded"
+        began = self._first_decoded if self._began is None else self._began
+        return f"first picture decoded after {self._first_decoded - began:.1f} s"
 
     async def _async_on_video_track(self, track: Any) -> None:
         """Start reading decoded frames from the camera's video track."""
@@ -76,6 +85,8 @@ class SnapshotSession(ServerWebRTCSession):
                     )
                     return  # the finally block signals the newest frame
                 self._latest_frame = frame
+                if self._first_decoded is None:
+                    self._first_decoded = asyncio.get_running_loop().time()
                 count += 1
                 if count > SNAPSHOT_SKIP_FRAMES:
                     self._frame_ready.set()

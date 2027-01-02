@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import re
+import threading
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -380,6 +382,53 @@ def make_hole_skipping_jitter_buffer(
     return HoleSkippingJitterBuffer
 
 
+def _detach_decoder(receiver: Any) -> tuple[threading.Thread | None, int]:
+    """Tell aiortc's decoder thread to end, and leave aiortc nothing to join.
+
+    aiortc ends that thread with Thread.join() on the event loop, so all of
+    Home Assistant stands still until the decoder has worked through what is
+    queued for it. Nobody will look at those pictures: they are dropped, the
+    thread gets the word that ends it, and aiortc's field is cleared.
+
+    Returns the thread, for a caller that can wait for it off the event
+    loop, and how many pictures were waiting.
+    """
+    thread = getattr(receiver, _DECODER_THREAD, None)
+    pending = getattr(receiver, _DECODER_QUEUE, None)
+    if not isinstance(thread, threading.Thread) or pending is None:
+        return None, 0
+    waiting = 0
+    if isinstance(pending, queue.Queue):  # the live view's own queue drains itself
+        while True:
+            try:
+                pending.get_nowait()
+            except queue.Empty:
+                break
+            waiting += 1
+    pending.put(None)
+    setattr(receiver, _DECODER_THREAD, None)
+    return thread, waiting
+
+
+def guard_decoder_stop(receiver: Any) -> bool:
+    """Keep a lost connection from joining the decoder on the event loop.
+
+    When the camera hangs up or the connection drops, aiortc stops the
+    decoder from inside its transport, before the session's own close runs.
+    """
+    original = getattr(receiver, "_handle_disconnect", None)
+    if not callable(original):
+        _LOGGER.debug("Cannot guard the decoder stop")
+        return False
+
+    def handle_disconnect() -> None:
+        _detach_decoder(receiver)
+        original()
+
+    receiver._handle_disconnect = handle_disconnect
+    return True
+
+
 def install_hole_skipping_jitter_buffer(
     receiver: Any, on_packet: Callable[[], None] | None = None
 ) -> bool:
@@ -475,6 +524,14 @@ DATACHANNEL_MAX_RETRANSMITS = 5
 # close_reason of the camera's hang-up when a call comes too soon after the
 # previous one ended. It takes calls again some 30-40 s later.
 CLOSE_REASON_BUSY = 93
+# aiortc's private decoder fields, the same in every version supported
+_DECODER_THREAD = "_RTCRtpReceiver__decoder_thread"
+_DECODER_QUEUE = "_RTCRtpReceiver__decoder_queue"
+# Seconds to wait, off the event loop, for the decoder to finish the
+# picture it is in. After that it is left to end by itself.
+DECODER_STOP_TIMEOUT = 10.0
+# A close that takes longer than this many seconds is reported
+SLOW_CLOSE = 1.0
 _PC_STATES = frozenset(
     {"new", "checking", "connecting", "connected", "completed", "disconnected",
      "failed", "closed"}
@@ -772,6 +829,7 @@ class ServerWebRTCSession:
                 self._receiver,
                 None if self.datachannel else self._coordinator.live_stream.on_packet,
             )
+            guard_decoder_stop(self._receiver)
             self._setup_video_receiver(self._receiver)
             if self.datachannel:
                 self._setup_channel()
@@ -1241,8 +1299,41 @@ class ServerWebRTCSession:
         parts.append(f"lasted {lasted:.1f} s")
         _LOGGER.info("%s session: %s", self._label, "; ".join(parts))
 
+    async def _async_stop_decoder(self) -> str:
+        """End aiortc's decoder thread without the event loop waiting for it.
+
+        RTCPeerConnection.close() would join it on the event loop (see
+        _detach_decoder). Here the wait for it runs in the executor.
+
+        Returns what to say about it in a report of a slow close.
+        """
+        thread, waiting = _detach_decoder(self._receiver)
+        if thread is None:
+            return ""
+
+        def join() -> float:
+            # Timed here: the event loop may be held up by something else
+            began = time.monotonic()
+            thread.join(DECODER_STOP_TIMEOUT)
+            return time.monotonic() - began
+
+        took = await asyncio.get_running_loop().run_in_executor(None, join)
+        if thread.is_alive():
+            text = f"decoder still busy after {took:.1f} s"
+        else:
+            text = f"decoder {took:.1f} s"
+        if waiting:
+            text += (
+                f", {waiting} picture{'' if waiting == 1 else 's'} "
+                f"{'was' if waiting == 1 else 'were'} waiting for it"
+            )
+        return text
+
     async def _async_close(self) -> None:
         """Close all remaining resources, even if an earlier step failed."""
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        decoder = ""
         try:
             await self._async_report()
         except Exception:  # noqa: BLE001 - a report must never block cleanup
@@ -1301,10 +1392,30 @@ class ServerWebRTCSession:
                 _LOGGER.debug("Error during %s MQTT cleanup", self._label)
 
         # Close PeerConnection
+        before_decoder = loop.time()
         if self._pc is not None:
             try:
-                await self._pc.close()
-            except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
-                _LOGGER.debug("Error closing %s PeerConnection", self._label)
+                decoder = await self._async_stop_decoder()
+            except Exception:  # noqa: BLE001 - aiortc then stops it itself
+                _LOGGER.debug("Could not stop the %s decoder", self._label)
+            finally:
+                # Also when cancelled during the wait for the decoder
+                try:
+                    await self._pc.close()
+                except Exception:  # noqa: BLE001 - continue cleanup without logging secrets
+                    _LOGGER.debug("Error closing %s PeerConnection", self._label)
 
+        now = loop.time()
+        if now - began >= SLOW_CLOSE:
+            # Tells a decoder that was behind from a wait somewhere else
+            parts = [f"before the connection {before_decoder - began:.1f} s"]
+            if decoder:
+                parts.append(decoder)
+            parts.append(f"connection {now - before_decoder:.1f} s in all")
+            _LOGGER.info(
+                "%s session: closing took %.1f s (%s)",
+                self._label,
+                now - began,
+                "; ".join(parts),
+            )
         _LOGGER.debug("%s session stopped", self._label)
