@@ -109,6 +109,50 @@ class TestTuyaMQTTClientConnect:
         assert ssl_ctx.verify_mode == ssl.CERT_NONE
 
     @pytest.mark.asyncio
+    async def test_certificate_failure_is_reported_again_after_a_good_connection(
+        self, mock_hass_with_loop, monkeypatch, caplog
+    ) -> None:
+        """One line per outage, not per run: the reconnect loop reports its
+        failures only at debug level, so a certificate that stops verifying
+        days after the start would otherwise leave no trace at all."""
+        import logging
+
+        from custom_components.tuya_peephole import mqtt as mqtt_module
+        from custom_components.tuya_peephole.exceptions import TuyaApiError
+
+        monkeypatch.setattr(mqtt_module, "_CERTIFICATE_REPORTED", set())
+        monkeypatch.setattr(mqtt_module, "MQTT_CONNECT_TIMEOUT", 0.01)
+        error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        error.verify_code = 10
+        error.verify_message = "certificate has expired"
+
+        async def connect(fails: bool) -> None:
+            mock_paho = MagicMock()
+            mock_paho.connect.side_effect = error if fails else None
+            client = mqtt_module.TuyaMQTTClient(mock_hass_with_loop)
+            with (
+                patch(
+                    "custom_components.tuya_peephole.mqtt.mqtt.Client",
+                    return_value=mock_paho,
+                ),
+                # The handshake passed; the broker's answer never comes here
+                pytest.raises(TuyaApiError),
+            ):
+                await client.async_connect(
+                    broker="broker.example",
+                    port=8883,
+                    client_id="web_test_msid",
+                    username="web_test_msid",
+                    password="testpass",
+                )
+
+        with caplog.at_level(logging.WARNING, logger=mqtt_module.__name__):
+            for fails in (True, True, False, True, True):
+                await connect(fails)
+        lines = [r.getMessage() for r in caplog.records if "certificate" in r.message]
+        assert len(lines) == 2
+
+    @pytest.mark.asyncio
     async def test_unverifiable_certificate_is_reported_once_and_not_worked_around(
         self, mock_hass_with_loop, monkeypatch, caplog
     ) -> None:

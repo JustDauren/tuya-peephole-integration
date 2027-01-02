@@ -23,8 +23,9 @@ from .models import TuyaMQTTMessage
 
 _LOGGER = logging.getLogger(__name__)
 
-# A certificate that does not verify is reported once per run: setup and the
-# reconnect loop both try again.
+# A certificate that does not verify is reported once per outage: setup and
+# the reconnect loop both try again, and the loop's failures are otherwise
+# logged only at debug level. A handshake that passes ends the outage.
 _CERTIFICATE_REPORTED: set[str] = set()
 
 
@@ -313,6 +314,7 @@ class TuyaMQTTClient:
             raise TuyaApiError(
                 f"MQTT connection to {broker}:{port} failed: {err}"
             ) from err
+        _CERTIFICATE_REPORTED.clear()  # the handshake passed
 
         # Wait for on_connect callback
         try:
