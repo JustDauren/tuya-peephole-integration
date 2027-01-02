@@ -16,7 +16,8 @@ from .preroll import AccessUnit
 COLD_TIMEOUT = 60
 MAX_DURATION = 300
 # A camera on weak power sends its first keyframe and stops. A clip with
-# less video than this, and none for the rest of its time, has failed.
+# less video than this and a hole at least this long (between two pictures,
+# or from the last one to the end) has failed.
 MIN_VIDEO = 1.0
 # Video is counted picture to picture, and a step longer than this counts
 # as this much: lone pictures seconds apart are not seconds of video.
@@ -58,6 +59,8 @@ class Clip:
         self._video = sum(
             min(max(b.time - a.time, 0.0), STEP) for a, b in pairwise(history)
         )
+        # Longest time without a picture
+        self._hole = max((b.time - a.time for a, b in pairwise(history)), default=0.0)
         self._end = now + duration
         if self._first is not None:
             self._end = min(self._end, self._first.time + MAX_DURATION)
@@ -68,13 +71,18 @@ class Clip:
         self._live = 0  # pictures accepted since the call
         self._restart = False
 
-    def extend(self, now: float, duration: int) -> None:
-        """Keep the original path and start, never shorten a recording."""
-        if self._finalizing:
-            return
+    def extend(self, now: float, duration: int) -> bool:
+        """Keep the original path and start, never shorten a recording.
+
+        Returns False once the file is being published: the caller then
+        starts a clip of its own instead of losing the request.
+        """
+        if self._finalizing or self._failure:
+            return False
         self._end = max(self._end, now + duration)
         if self._first is not None:
             self._end = min(self._end, self._first.time + MAX_DURATION)
+        return True
 
     def fail(self, reason: str) -> None:
         """Wake the writer for an orderly abort, including during unload."""
@@ -108,7 +116,7 @@ class Clip:
             self._history = []  # not yet written, or already in the file
             self._last = None
             self._pictures = 0
-            self._video = 0.0
+            self._video = self._hole = 0.0
             self._first = unit
             self._end = max(self._end, unit.time + self._duration)
         if self._need_key and not unit.keyframe:
@@ -122,6 +130,7 @@ class Clip:
         self._pending.append(unit)
         if self._last is not None:
             self._video += min(max(unit.time - self._last, 0.0), STEP)
+            self._hole = max(self._hole, unit.time - self._last)
         self._last = unit.time
         self._pictures += 1
         self._changed.set()
@@ -185,9 +194,7 @@ class Clip:
             assert first is not None
             end = self._end
             last = first.time if self._last is None else self._last
-            if self._video < MIN_VIDEO and end - last > max(
-                MIN_VIDEO, (end - first.time) / 2
-            ):
+            if self._video < MIN_VIDEO and max(self._hole, end - last) >= MIN_VIDEO:
                 count = self._pictures
                 self.fail(
                     f"Video stopped after {count} picture{'' if count == 1 else 's'}"
@@ -216,6 +223,7 @@ class Clip:
                     "size": size,
                     "cold": self._cold,
                     "delay": max(0.0, first.time - self._called),
+                    "pictures_after_call": self._live,
                 },
             )
         finally:

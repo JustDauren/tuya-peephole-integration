@@ -83,6 +83,9 @@ def coord(mock_recording_coordinator, monkeypatch):
     monkeypatch.setattr(ls, "LIVE_IDLE_TIMEOUT", 0.01)
     # The pause after a connection that was cut short has its own tests
     monkeypatch.setattr(ls, "SHORT_SESSION", 0)
+    # Pictures here are few and seconds apart. Whether a clip holds enough
+    # video has its own tests, which set this themselves.
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0)
     return coordinator
 
 
@@ -503,3 +506,136 @@ async def test_lone_pictures_seconds_apart_are_not_a_recording(
     assert data == {"path": str(path), "reason": "Video stopped after 2 pictures"}
     assert list(tmp_path.iterdir()) == []
     await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_lone_pictures_late_in_a_clip_are_not_a_recording(
+    coord, tmp_path, monkeypatch
+):
+    """The second lone picture may come near the end of the clip: what is
+    left after it is short, but the clip still holds no video."""
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    monkeypatch.setattr(recorder, "STEP", 0.01)
+    path = tmp_path / "late.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.6, 10)
+    await _until(lambda: coord.sessions)
+    session = coord.sessions[0]
+    session.send(0)
+    await asyncio.sleep(0.57)  # the rest of the clip is shorter than MIN_VIDEO
+    session.send(0)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Video stopped after 2 pictures"}
+    assert list(tmp_path.iterdir()) == []
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_saved_event_counts_the_pictures_recorded_after_the_call(
+    coord, tmp_path
+):
+    """With standby a clip can hold only the seconds before the call, when
+    the camera stopped sending right then. The event must let an automation
+    tell that from a clip that shows what happened next."""
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send(0, -3)
+    session.send(1, -2)
+    session.send(2, -1)
+    live.record_clip(str(tmp_path / "past.mp4"), 0.2, 5)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    assert data["pictures_after_call"] == 0
+    assert data["lookback"] == pytest.approx(3, abs=0.1)
+    coord.hass.bus.async_fire.reset_mock()
+
+    live.record_clip(str(tmp_path / "both.mp4"), 0.2, 5)
+    session.send(3)
+    session.send(4)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    assert data["pictures_after_call"] == 2
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_call_while_the_previous_clip_is_being_published_gets_its_own_clip(
+    coord, tmp_path, monkeypatch
+):
+    """The finished clip can no longer be extended. The new request (a second
+    visitor) must not vanish without a file and without an event."""
+    finishing, release = asyncio.Event(), threading.Event()
+    finish = recorder.Mp4Writer.finish
+    loop = asyncio.get_running_loop()
+
+    def delayed(writer, end):
+        if not release.is_set():
+            loop.call_soon_threadsafe(finishing.set)
+            assert release.wait(_WAIT)
+        return finish(writer, end)
+
+    monkeypatch.setattr(recorder.Mp4Writer, "finish", delayed)
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send(0)
+    first, second = tmp_path / "first.mp4", tmp_path / "second.mp4"
+    live.record_clip(str(first), 0.02, 1)
+    await asyncio.wait_for(finishing.wait(), _WAIT)
+
+    live.record_clip(str(second), 0.2, 1)
+    release.set()
+    await _until(lambda: coord.hass.bus.async_fire.call_count == 1)
+    await asyncio.sleep(0.01)  # the first clip's task is over
+    # The first clip, on its way out, must not take the second one with it
+    session.send(0)
+    session.send(1)
+
+    await _until(lambda: coord.hass.bus.async_fire.call_count == 2)
+    await _until(lambda: live._recording is None)
+    saved = {
+        call.args[1]["path"]: call.args[1]["pictures_after_call"]
+        for call in coord.hass.bus.async_fire.call_args_list
+        if call.args[0] == EVENT_RECORDING_SAVED
+    }
+    assert saved == {str(first): 0, str(second): 2}
+    assert first.exists() and second.exists()
+    assert live.active  # standby goes on
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unload_waits_for_a_replaced_clip_that_is_still_being_published(
+    coord, tmp_path, monkeypatch
+):
+    """Unload must not return while a worker thread still writes a file."""
+    finishing, release = asyncio.Event(), threading.Event()
+    finish = recorder.Mp4Writer.finish
+    loop = asyncio.get_running_loop()
+
+    def delayed(writer, end):
+        if not release.is_set():
+            loop.call_soon_threadsafe(finishing.set)
+            assert release.wait(_WAIT)
+        return finish(writer, end)
+
+    monkeypatch.setattr(recorder.Mp4Writer, "finish", delayed)
+    live = coord.live_stream
+    session = await _standby(coord)
+    session.send(0)
+    first = tmp_path / "first.mp4"
+    live.record_clip(str(first), 0.02, 1)
+    await asyncio.wait_for(finishing.wait(), _WAIT)
+    live.record_clip(str(tmp_path / "second.mp4"), 5, 1)
+
+    unload = asyncio.create_task(live.async_shutdown())
+    await asyncio.sleep(0.05)
+    assert not unload.done()  # the first file is not published yet
+    release.set()
+    await asyncio.wait_for(unload, _WAIT)
+    assert first.exists()
+    events = {
+        call.args[0]: call.args[1]["path"]
+        for call in coord.hass.bus.async_fire.call_args_list
+    }
+    assert events == {
+        EVENT_RECORDING_SAVED: str(first),
+        EVENT_RECORDING_FAILED: str(tmp_path / "second.mp4"),
+    }

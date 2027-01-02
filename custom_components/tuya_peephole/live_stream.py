@@ -173,6 +173,8 @@ class LiveStream:
         self._ring = Preroll()
         self._clip: Clip | None = None
         self._recording: asyncio.Task[None] | None = None
+        # Clips replaced while their file was being published
+        self._finishing: set[asyncio.Task[None]] = set()
 
         self.standby = False
         self._last_video: float | None = None
@@ -345,9 +347,10 @@ class LiveStream:
         if self._idle_handle is not None:
             self._idle_handle.cancel()
             self._idle_handle = None
-        if self._clip is not None:
-            self._clip.extend(now, duration)
+        if self._clip is not None and self._clip.extend(now, duration):
             return
+        # No clip, or one whose file is already being published: this
+        # request gets a clip of its own, and the earlier one ends by itself
         # The pictures from before a reconnect, or from before the receiver
         # began waiting for a keyframe after a lost packet, are still what
         # happened in the seconds asked for. Leave out only history that
@@ -364,6 +367,8 @@ class LiveStream:
             history,
             resume_at_keyframe=not fresh,
         )
+        if self._recording is not None:
+            self._finishing.add(self._recording)  # awaited at shutdown
         self._recording = self._coordinator.hass.async_create_background_task(
             self._async_record(clip), "tuya_peephole record clip"
         )
@@ -394,10 +399,12 @@ class LiveStream:
         try:
             await clip.async_run(self._ensure_running)
         finally:
-            self._clip = None
-            self._recording = None
-            if not self._viewers and not self.standby:
-                self.stop()
+            self._finishing.discard(asyncio.current_task())
+            if self._clip is clip:  # not replaced while its file was published
+                self._clip = None
+                self._recording = None
+                if not self._viewers and not self.standby:
+                    self.stop()
 
     def _ensure_running(self) -> None:
         """Start the shared task or let a new consumer interrupt backoff."""
@@ -505,7 +512,7 @@ class LiveStream:
         """Wait for the receiver and any pending file cleanup before teardown."""
         self._shutdown = True
         self.stop()
-        pending = self._closing.copy()
+        pending = self._closing | self._finishing
         if self._clip is not None and self._recording is not None:
             self._clip.fail("Integration unloaded")
             pending.add(self._recording)
