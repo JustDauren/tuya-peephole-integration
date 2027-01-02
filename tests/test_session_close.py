@@ -257,3 +257,37 @@ async def test_snapshot_report_says_when_the_first_picture_was_decoded(
     assert text.startswith("first picture decoded after 2.")
     assert text.endswith(" s")
     await session._async_close_media()
+
+
+def test_an_aiortc_without_the_known_fields_is_reported_once(
+    monkeypatch, caplog
+) -> None:
+    """After an aiortc update that renames them the protection is gone.
+    That must not happen silently."""
+    monkeypatch.setattr(ws, "_UNKNOWN_AIORTC_REPORTED", set())
+
+    class _Renamed:
+        def _handle_disconnect(self) -> None:
+            pass
+
+    with caplog.at_level(logging.WARNING, logger=ws.__name__):
+        assert not ws.guard_decoder_stop(_Renamed())
+        assert not ws.guard_decoder_stop(_Renamed())
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "aiortc" in warnings[0].getMessage()
+    assert "wait for the video decoder" in warnings[0].getMessage()
+
+
+def test_a_known_aiortc_is_not_reported(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(ws, "_UNKNOWN_AIORTC_REPORTED", set())
+    receiver = _Receiver(per_picture=0.0, pictures=0)
+    receiver._handle_disconnect = lambda: None
+
+    with caplog.at_level(logging.WARNING, logger=ws.__name__):
+        assert ws.guard_decoder_stop(receiver)
+
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+    getattr(receiver, _QUEUE).put(None)
+    getattr(receiver, _THREAD).join(2)

@@ -417,8 +417,19 @@ def guard_decoder_stop(receiver: Any) -> bool:
     decoder from inside its transport, before the session's own close runs.
     """
     original = getattr(receiver, "_handle_disconnect", None)
-    if not callable(original):
-        _LOGGER.debug("Cannot guard the decoder stop")
+    if not (
+        callable(original)
+        and hasattr(receiver, _DECODER_THREAD)
+        and hasattr(receiver, _DECODER_QUEUE)
+    ):
+        # Without them aiortc stops its decoder the way it always did
+        if not _UNKNOWN_AIORTC_REPORTED:
+            _UNKNOWN_AIORTC_REPORTED.add("decoder")
+            _LOGGER.warning(
+                "The installed aiortc is not laid out as this integration "
+                "expects: closing a video connection can make Home Assistant "
+                "wait for the video decoder. Please report this"
+            )
         return False
 
     def handle_disconnect() -> None:
@@ -532,6 +543,8 @@ _DECODER_QUEUE = "_RTCRtpReceiver__decoder_queue"
 DECODER_STOP_TIMEOUT = 10.0
 # A close that takes longer than this many seconds is reported
 SLOW_CLOSE = 1.0
+# Filled once the missing fields were reported, to say it once per run
+_UNKNOWN_AIORTC_REPORTED: set[str] = set()
 _PC_STATES = frozenset(
     {"new", "checking", "connecting", "connected", "completed", "disconnected",
      "failed", "closed"}
