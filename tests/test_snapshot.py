@@ -359,6 +359,43 @@ class TestAsyncCaptureSnapshot:
         mock_recording_coordinator.async_wake_camera.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_capture_does_not_wait_for_a_wake_nobody_confirms(
+        self, mock_recording_coordinator
+    ) -> None:
+        """A peephole whose Wi-Fi module stays online answers the offer at
+        once and starts its camera on it, but often never confirms the wake.
+        The wake goes out first and keeps going alongside the stream."""
+        from custom_components.tuya_peephole import snapshot
+
+        coord = mock_recording_coordinator
+        events: list[str] = []
+
+        async def never_confirmed(force: bool = False) -> bool:
+            events.append("wake")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("wake cancelled")
+                raise
+            return True
+
+        coord.async_wake_camera = AsyncMock(side_effect=never_confirmed)
+        frame = MagicMock(width=640, height=480)
+        session, patcher = self._patch_session(frame=frame)
+        session.async_start = AsyncMock(
+            side_effect=lambda: events.append("offer") or True
+        )
+        with patcher, patch.object(
+            snapshot, "WAKE_HEAD_START", 0.01, create=True
+        ), patch.object(snapshot, "frame_to_jpeg", return_value=b"jpeg"):
+            image = await asyncio.wait_for(
+                snapshot.async_capture_snapshot(coord), timeout=2
+            )
+
+        assert image == b"jpeg"
+        assert events == ["wake", "offer", "wake cancelled"]
+
+    @pytest.mark.asyncio
     async def test_capture_without_aiortc(self, mock_recording_coordinator) -> None:
         """aiortc missing -> None without waking the camera."""
         from custom_components.tuya_peephole import snapshot

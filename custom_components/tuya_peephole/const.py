@@ -66,6 +66,11 @@ WAKE_COOLDOWN = 5  # seconds between wake requests
 # The official app resends the wake packet every second until the camera
 # wakes, unless the cloud supplies its own schedule (p2pConfig.wakeScheduleMs)
 WAKE_RESEND_INTERVAL = 1  # seconds
+# An offer goes out this long after the first wake packet, whether or not
+# the camera has confirmed it: the wake schedule continues alongside. A
+# peephole whose Wi-Fi module stays online answers at once and starts its
+# camera on the offer (first picture ~5 s later), and often confirms nothing.
+WAKE_HEAD_START = 1
 MOTION_CLEAR_TIMEOUT = 30  # seconds before motion auto-clears
 
 # WebRTC signaling settings

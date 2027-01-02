@@ -18,6 +18,7 @@ from .const import (
     SNAPSHOT_NO_FRAME_TIMEOUT,
     SNAPSHOT_RELAY_SILENCE_TIMEOUT,
     SNAPSHOT_SKIP_FRAMES,
+    WAKE_HEAD_START,
 )
 from .live_session import LiveSession
 from .models import CameraState
@@ -53,7 +54,6 @@ BUSY_DELAY_MAX = 160
 # after one such call the other way.
 WAY_FAILURES = 2
 VIDEO_FRESH = 3  # seconds since the last complete encoded picture
-WAKE_HEAD_START = 1  # continue the wake schedule alongside negotiation
 
 
 @dataclass(slots=True)

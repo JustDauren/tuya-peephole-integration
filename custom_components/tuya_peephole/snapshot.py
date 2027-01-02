@@ -20,6 +20,7 @@ from .const import (
     SNAPSHOT_SILENCE_TIMEOUT,
     SNAPSHOT_SKIP_FRAMES,
     SNAPSHOT_STALL_TIMEOUT,
+    WAKE_HEAD_START,
 )
 from .webrtc_session import AIORTC_AVAILABLE, ServerWebRTCSession
 
@@ -196,33 +197,40 @@ async def _async_capture_from_stream(
     coordinator: TuyaPeepholeCoordinator,
 ) -> bytes | None:
     """Wake the camera and grab one frame over a WebRTC session of its own."""
-    # Same flow as the official app's live view: always send the CRC32 wake before an offer,
-    # and use fresh WebRTC config because auth tokens expire.
-    if not await coordinator.async_wake_camera(force=True):
-        _LOGGER.debug("Camera did not confirm wake, trying snapshot anyway")
-    await coordinator.async_prepare_webrtc_config()
-
+    # Same flow as the official app's live view: always send the CRC32 wake
+    # before an offer, and use fresh WebRTC config because auth tokens expire.
+    # The offer does not wait for the camera to confirm the wake (see
+    # WAKE_HEAD_START): the wake packets keep going alongside the stream.
+    wake = asyncio.create_task(coordinator.async_wake_camera(force=True))
     frame = None
-    use_relays = False
-    for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
-        session = SnapshotSession(coordinator, use_relays)
-        try:
-            if not await session.async_start():
-                _LOGGER.debug("Snapshot: could not open a stream to the camera")
-                return None
-            frame = await session.async_wait_frame()
-        finally:
-            await session.async_stop()
-        if frame is not None:
-            break
-        _LOGGER.debug(
-            "Snapshot: no video frame (attempt %d of %d, relays: %s)",
-            attempt,
-            SNAPSHOT_ATTEMPTS,
-            use_relays,
-        )
-        if not session.connected:
-            use_relays = True
+    try:
+        await asyncio.wait({wake}, timeout=WAKE_HEAD_START)
+        await coordinator.async_prepare_webrtc_config()
+        use_relays = False
+        for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
+            session = SnapshotSession(coordinator, use_relays)
+            try:
+                if not await session.async_start():
+                    _LOGGER.debug(
+                        "Snapshot: could not open a stream to the camera"
+                    )
+                    return None
+                frame = await session.async_wait_frame()
+            finally:
+                await session.async_stop()
+            if frame is not None:
+                break
+            _LOGGER.debug(
+                "Snapshot: no video frame (attempt %d of %d, relays: %s)",
+                attempt,
+                SNAPSHOT_ATTEMPTS,
+                use_relays,
+            )
+            if not session.connected:
+                use_relays = True
+    finally:
+        wake.cancel()
+        await asyncio.gather(wake, return_exceptions=True)
 
     if frame is None:
         _LOGGER.warning(
