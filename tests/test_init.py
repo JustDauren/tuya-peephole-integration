@@ -92,6 +92,36 @@ class TestAsyncSetupEntry:
         mock_hass.config_entries.async_schedule_reload.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_setup_entry_tears_the_coordinator_down_when_mqtt_fails(
+        self, mock_hass: MagicMock, mock_config_entry: object
+    ) -> None:
+        """Home Assistant tries the setup again with a new coordinator. The
+        one that failed must not stay behind with a connection or a task."""
+        from homeassistant.exceptions import ConfigEntryNotReady
+
+        setup_entry = _get_setup_entry()
+        mock_api = MagicMock()
+        mock_api.async_login = AsyncMock(return_value={"sid": "test_sid"})
+        mock_coord = _make_mock_coordinator()
+        mock_coord.async_connect_mqtt.side_effect = RuntimeError("no broker")
+
+        with (
+            patch(
+                "custom_components.tuya_peephole.async_create_clientsession",
+                return_value=MagicMock(),
+            ),
+            patch("custom_components.tuya_peephole.TuyaSmartAPI", return_value=mock_api),
+            patch(
+                "custom_components.tuya_peephole.TuyaPeepholeCoordinator",
+                return_value=mock_coord,
+            ),
+            pytest.raises(ConfigEntryNotReady),
+        ):
+            await setup_entry(mock_hass, mock_config_entry)
+
+        mock_coord.async_teardown.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("accept", "verify"), [(False, True), (True, False)])
     async def test_setup_entry_tells_the_coordinator_whether_to_verify_mqtt(
         self, mock_hass: MagicMock, mock_config_entry: object, accept, verify

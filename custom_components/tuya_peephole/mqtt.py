@@ -39,8 +39,8 @@ class TuyaMQTTClient:
     The client connects to Tuya's MQTT broker over TLS and verifies the
     broker's certificate and name. verify_tls=False, for a broker with a
     self-signed certificate, is the owner's explicit choice and never a
-    fallback. Automatic reconnection is handled by paho's built-in
-    reconnect_delay_set with exponential backoff.
+    fallback. paho never reconnects by itself: a lost connection is
+    reported to the owner, which makes a new one with a new client.
     """
 
     def __init__(self, hass: HomeAssistant, verify_tls: bool = True) -> None:
@@ -58,8 +58,12 @@ class TuyaMQTTClient:
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id=None,
             protocol=mqtt.MQTTv311,
+            reconnect_on_failure=False,
         )
         self._connected = asyncio.Event()
+        # The connection ended before the broker had accepted it
+        self._refused = asyncio.Event()
+        self._refusal: str | None = None
         self._misc_task: asyncio.Task[None] | None = None
 
         # User-provided callbacks
@@ -162,6 +166,8 @@ class TuyaMQTTClient:
                 self._on_connected_callback()
         else:
             _LOGGER.debug("MQTT connection failed: reason_code=%s", reason_code)
+            self._refusal = str(reason_code)
+            self._refused.set()
 
     def _on_disconnect(
         self,
@@ -173,11 +179,18 @@ class TuyaMQTTClient:
     ) -> None:
         """Handle MQTT disconnection.
 
-        Paho handles automatic reconnection via reconnect_delay_set.
-        We clear the connected event and notify the coordinator.
+        We clear the connected event and notify the coordinator, whose
+        reconnect loop makes the new connection.
         """
+        accepted = self._connected.is_set()
         self._connected.clear()
         _LOGGER.debug("MQTT disconnected: reason_code=%s", reason_code)
+        if not accepted:
+            # The attempt to connect has failed, and async_connect() says
+            # so. The owner never had this connection, so it has not lost
+            # one and starts no reconnecting.
+            self._refused.set()
+            return
         if self._on_disconnected_callback is not None:
             self._on_disconnected_callback()
 
@@ -233,8 +246,9 @@ class TuyaMQTTClient:
     ) -> None:
         """Connect to the Tuya MQTT broker over TLS.
 
-        Uses async_add_executor_job for the blocking connect() call
-        to avoid blocking the event loop (paho's connect is synchronous).
+        The blocking connect() call runs in a worker thread (paho's connect
+        is synchronous). All or nothing: an attempt that fails or is
+        cancelled leaves no connection behind.
 
         Args:
             broker: MQTT broker hostname.
@@ -251,6 +265,9 @@ class TuyaMQTTClient:
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id=client_id,
             protocol=mqtt.MQTTv311,
+            # Or paho answers a refused protocol version by connecting
+            # again by itself, blocking, on the event loop
+            reconnect_on_failure=False,
         )
         self._client.username_pw_set(username, password)
 
@@ -283,14 +300,23 @@ class TuyaMQTTClient:
         self._client.on_disconnect = self._on_disconnect
         self._client.on_message = self._on_message
 
-        # Configure automatic reconnect with exponential backoff
-        self._client.reconnect_delay_set(min_delay=1, max_delay=120)
-
-        # Connect in executor to avoid blocking event loop
+        # Connect in a worker thread: paho's connect() blocks. The future is
+        # this attempt's own, because connect() goes on in its thread when
+        # the wait for it is cancelled.
+        client = self._client
+        job = asyncio.get_running_loop().run_in_executor(
+            None, client.connect, broker, port, MQTT_KEEPALIVE
+        )
         try:
-            await self._hass.async_add_executor_job(
-                self._client.connect, broker, port, MQTT_KEEPALIVE
-            )
+            await asyncio.wait({job})
+        except asyncio.CancelledError:
+            # It would log in and stay connected with nobody left to close
+            # it. Not waited for: a stalled handshake can take a minute.
+            self._silence()
+            job.add_done_callback(lambda job: self._abandon(client, job))
+            raise
+        try:
+            job.result()
         except ssl.SSLCertVerificationError as err:
             # No second try without verification: whoever intercepts the
             # connection shows exactly such a certificate.
@@ -307,24 +333,78 @@ class TuyaMQTTClient:
                     "certificate\" in the integration's options",
                     reason,
                 )
+            # Not "from err": its text names the broker, and Home Assistant
+            # prints the chain when debug logging is on.
             raise TuyaApiError(
                 f"MQTT broker certificate could not be verified: {reason}"
-            ) from err
+            ) from None
         except OSError as err:
             raise TuyaApiError(
                 f"MQTT connection to {broker}:{port} failed: {err}"
             ) from err
         _CERTIFICATE_REPORTED.clear()  # the handshake passed
 
-        # Wait for on_connect callback
+        # Wait for the broker's answer
         try:
-            await asyncio.wait_for(
-                self._connected.wait(), timeout=MQTT_CONNECT_TIMEOUT
+            accepted = await asyncio.wait_for(
+                self._async_answer(), timeout=MQTT_CONNECT_TIMEOUT
             )
         except TimeoutError as err:
+            self._drop(client)
             raise TuyaApiError(
                 f"MQTT connection to {broker}:{port} timed out"
             ) from err
+        except asyncio.CancelledError:
+            self._drop(client)
+            raise
+        if not accepted:
+            self._drop(client)
+            raise TuyaApiError(
+                "MQTT broker did not accept the connection: "
+                f"{self._refusal or 'it was closed'}"
+            )
+
+    async def _async_answer(self) -> bool:
+        """Wait for the broker's answer; True if it accepted the connection."""
+        waits = [
+            asyncio.ensure_future(event.wait())
+            for event in (self._connected, self._refused)
+        ]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        return self._connected.is_set()
+
+    def _silence(self) -> None:
+        """Tell the owner nothing more: its attempt to connect has ended."""
+        self._message_callback = None
+        self._on_connected_callback = None
+        self._on_disconnected_callback = None
+
+    def _drop(self, client: mqtt.Client) -> None:
+        """Close what an attempt to connect that did not complete has opened.
+
+        The socket is open and the login sent, but the attempt failed or was
+        cancelled. At setup nobody else closes it, and what it later reports
+        would reach an owner that was thrown away.
+        """
+        self._silence()
+        self._connected.clear()
+        try:
+            client.disconnect()
+        except Exception:  # noqa: BLE001 - it is being discarded
+            _LOGGER.debug("Error closing an MQTT connection that did not complete")
+        if self._misc_task is not None:
+            self._misc_task.cancel()
+            self._misc_task = None
+
+    def _abandon(self, client: mqtt.Client, job: asyncio.Future[Any]) -> None:
+        """connect() has ended in its thread after its attempt was cancelled."""
+        if not job.cancelled():
+            job.exception()  # looked at, so not reported as unseen
+        self._drop(client)
 
     def subscribe(self, topic: str, qos: int = 0) -> None:
         """Subscribe to an MQTT topic.

@@ -467,7 +467,13 @@ _paho_mqtt_client.MQTTMessage = _MockMQTTMessage  # type: ignore[attr-defined]
 class _MockPahoClient:
     """Mock paho.mqtt.client.Client with standard methods."""
 
-    def __init__(self, callback_api_version=None, client_id=None, protocol=None):
+    def __init__(
+        self,
+        callback_api_version=None,
+        client_id=None,
+        protocol=None,
+        reconnect_on_failure=True,
+    ):
         self._client_id = (client_id or "").encode() if isinstance(client_id, str) else b""
         self.on_connect = None
         self.on_disconnect = None

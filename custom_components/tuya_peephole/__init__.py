@@ -176,6 +176,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_connect_mqtt()
         _LOGGER.debug("MQTT connected")
     except Exception as err:
+        # Home Assistant tries again with a new coordinator: this one must
+        # not stay behind with a connection or a reconnect loop.
+        await coordinator.async_teardown()
         raise ConfigEntryNotReady("MQTT connection failed") from err
 
     await coordinator.async_config_entry_first_refresh()
