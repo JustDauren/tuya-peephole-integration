@@ -66,7 +66,7 @@ data:
   lookback: 10
 ```
 
-The action returns immediately. `lookback` (0–60 seconds, default 10) starts at the key frame at or before the requested time, or the earliest one available. Actual history can be longer by part of a group of pictures. `duration` (1–300 seconds, default 20) runs from the call. Without recent usable history the camera gets 60 seconds to deliver a complete key frame, then the duration starts. Another trigger during recording extends the same file, up to 300 seconds **including** history. A trigger that comes when the file can take no more (it has reached 300 seconds, or is already being saved) starts a new recording under the name given with it.
+The action returns immediately. `lookback` (0–60 seconds, default 10) starts at the key frame at or before the requested time, or the earliest one available. Actual history can be longer by part of a group of pictures. `duration` (1–300 seconds, default 20) runs from the call. Without recent usable history the camera gets 60 seconds to deliver a complete key frame, then the duration starts. Another trigger during recording extends the same file, up to 300 seconds **including** history. A trigger that comes when the file can take no more (it has reached 300 seconds, is already being saved, or has waited its 60 seconds for a key frame in vain) starts a new recording under the name given with it.
 
 Clips are video-only MP4s. The camera's PCMU audio would require transcoding for browser playback. A reconnect can freeze the picture until a key frame with matching video parameters arrives. The integration creates missing folders and publishes the finished file without overwriting anything. The destination filesystem must support hard links.
 

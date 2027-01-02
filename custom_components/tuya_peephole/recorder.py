@@ -25,7 +25,9 @@ MIN_VIDEO = 1.0
 STEP = 0.2
 # A step shorter than this counts as this much. Pictures are timed by their
 # arrival, and those held up on the way (a reliable channel on weak Wi-Fi)
-# arrive all at once: each of them is still a picture of video.
+# arrive all at once: each of them is still a picture of video. In all, a
+# clip holds no more video than the time from its first picture to its
+# last, which is what the file plays.
 PICTURE = 0.04
 # When the video stops before the clip ends, the file ends this long after
 # the last picture instead of holding it for the seconds that are missing.
@@ -93,10 +95,19 @@ class Clip:
             # As long as it may be. Its last pictures may still be on their
             # way to the file, but it takes no more.
             return False
+        if self._first is None and now >= self._called + COLD_TIMEOUT:
+            # About to fail for the lack of a keyframe: it takes none now
+            return False
         self._end = max(self._end, now + duration)
         if self._first is not None:
             self._end = min(self._end, self._first.time + MAX_DURATION)
         return True
+
+    def _video_held(self) -> float:
+        """Seconds of video in the clip, as counted and as the file plays."""
+        if self._first is None or self._last is None:
+            return 0.0
+        return min(self._video, self._last - self._first.time)
 
     def fail(self, reason: str) -> None:
         """Wake the writer for an orderly abort, including during unload."""
@@ -208,7 +219,8 @@ class Clip:
             assert first is not None
             end = self._end
             last = first.time if self._last is None else self._last
-            if self._video < MIN_VIDEO and max(self._hole, end - last) >= MIN_VIDEO:
+            held = self._video_held()
+            if held < MIN_VIDEO and max(self._hole, end - last) >= MIN_VIDEO:
                 count = self._pictures
                 self.fail(
                     f"Video stopped after {count} picture{'' if count == 1 else 's'}"

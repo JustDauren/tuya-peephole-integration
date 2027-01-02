@@ -666,6 +666,26 @@ async def test_many_lone_pictures_do_not_add_up_to_video(
     await live.async_shutdown()
 
 
+@pytest.mark.asyncio
+async def test_one_burst_and_then_nothing_is_a_failed_recording(
+    coord, tmp_path, monkeypatch
+):
+    """Eight pictures arrive at one moment and nothing follows. Counted one
+    by one they would pass for video; the file would play an instant."""
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    monkeypatch.setattr(recorder, "STEP", 0.01)
+    path = tmp_path / "burst.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.8, 10)
+    await _until(lambda: coord.sessions)
+    for _ in range(8):
+        coord.sessions[0].send(0)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Video stopped after 8 pictures"}
+    assert list(tmp_path.iterdir()) == []
+    await live.async_shutdown()
+
+
 def test_a_clip_at_its_longest_cannot_be_extended(mock_hass):
     """Its last pictures may still be on their way to the file, but it takes
     no more: a request that comes now needs a clip of its own."""
@@ -697,7 +717,23 @@ def test_video_that_arrives_in_bursts_after_stalls_is_a_recording(mock_hass):
     ]
     clip = recorder.Clip(mock_hass, "/media/clip.mp4", 20, 10, history)
     assert clip._hole >= recorder.MIN_VIDEO
-    assert clip._video >= recorder.MIN_VIDEO
+    assert clip._video_held() >= recorder.MIN_VIDEO
+
+
+def test_one_burst_and_nothing_after_it_is_not_a_second_of_video(mock_hass):
+    """Pictures that came within an eighth of a second, with no stall before
+    them, are an eighth of a second in the file, however many they are."""
+    history = [replace(_PICTURES[0], time=picture * 0.005) for picture in range(26)]
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 1, 10, history)
+    assert clip._video_held() == pytest.approx(0.125)
+
+
+def test_a_cold_clip_past_its_wait_for_a_keyframe_cannot_be_extended(mock_hass):
+    """It is about to fail for the lack of a keyframe and takes no pictures
+    any more: a request that comes now needs a clip of its own."""
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 50, 10, [])
+    assert clip.extend(109, 20) is True
+    assert clip.extend(110, 20) is False
 
 
 def test_lone_pictures_in_the_history_are_no_video_however_many(mock_hass):
