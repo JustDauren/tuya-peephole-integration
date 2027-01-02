@@ -410,13 +410,22 @@ def _detach_decoder(receiver: Any) -> tuple[threading.Thread | None, int]:
     return thread, waiting
 
 
-def guard_decoder_stop(receiver: Any) -> bool:
-    """Keep a lost connection from joining the decoder on the event loop.
+def guard_decoder_stop(
+    receiver: Any,
+    detached: Callable[[threading.Thread, int], None] | None = None,
+) -> bool:
+    """Make aiortc stop this receiver's decoder without waiting for it.
 
-    When the camera hangs up or the connection drops, aiortc stops the
-    decoder from inside its transport, before the session's own close runs.
+    aiortc stops the decoder from several places: RTCPeerConnection.close()
+    (also the one it starts by itself once the last transport has closed),
+    its transport when the connection drops, and, before 1.18, an RTCP BYE.
+    All of them go through one private method of the receiver, which joins
+    the thread on the event loop. That method is replaced on this receiver.
+
+    detached is told about each thread that was left to end by itself, so
+    that the session's close can wait for it off the event loop.
     """
-    original = getattr(receiver, "_handle_disconnect", None)
+    original = getattr(receiver, _STOP_DECODER, None)
     if not (
         callable(original)
         and hasattr(receiver, _DECODER_THREAD)
@@ -432,11 +441,21 @@ def guard_decoder_stop(receiver: Any) -> bool:
             )
         return False
 
-    def handle_disconnect() -> None:
-        _detach_decoder(receiver)
-        original()
+    def stop_decoder() -> None:
+        try:
+            thread, waiting = _detach_decoder(receiver)
+        except Exception:  # the decoder must be stopped all the same
+            _LOGGER.warning(
+                "Could not stop the video decoder without waiting for it; "
+                "leaving it to aiortc",
+                exc_info=True,
+            )
+            original()
+            return
+        if thread is not None and detached is not None:
+            detached(thread, waiting)
 
-    receiver._handle_disconnect = handle_disconnect
+    setattr(receiver, _STOP_DECODER, stop_decoder)
     return True
 
 
@@ -538,6 +557,7 @@ CLOSE_REASON_BUSY = 93
 # aiortc's private decoder fields, the same in every version supported
 _DECODER_THREAD = "_RTCRtpReceiver__decoder_thread"
 _DECODER_QUEUE = "_RTCRtpReceiver__decoder_queue"
+_STOP_DECODER = "_RTCRtpReceiver__stop_decoder"
 # Seconds to wait, off the event loop, for the decoder to finish the
 # picture it is in. After that it is left to end by itself.
 DECODER_STOP_TIMEOUT = 10.0
@@ -717,6 +737,8 @@ class ServerWebRTCSession:
         self._unrouted: dict[int, int] = {}  # payload type: packets refused
         self._rtp_seen: list[int] | None = None  # [RTP packets decrypted]
         self._receiver: Any = None  # RTCRtpReceiver of the video
+        # Decoder threads that aiortc was kept from waiting for
+        self._detached: list[tuple[threading.Thread, int]] = []
         self.connected = False  # whether the PeerConnection ever connected
         self._pc: Any = None  # RTCPeerConnection (typed as Any for optional dep)
         self._session_id: str | None = None
@@ -842,7 +864,7 @@ class ServerWebRTCSession:
                 self._receiver,
                 None if self.datachannel else self._coordinator.live_stream.on_packet,
             )
-            guard_decoder_stop(self._receiver)
+            self._guard_decoders()
             self._setup_video_receiver(self._receiver)
             if self.datachannel:
                 self._setup_channel()
@@ -1312,29 +1334,47 @@ class ServerWebRTCSession:
         parts.append(f"lasted {lasted:.1f} s")
         _LOGGER.info("%s session: %s", self._label, "; ".join(parts))
 
-    async def _async_stop_decoder(self) -> str:
-        """End aiortc's decoder thread without the event loop waiting for it.
+    def _guard_decoders(self) -> None:
+        """Keep aiortc from waiting for a decoder on the event loop."""
+        for transceiver in self._pc.getTransceivers():
+            guard_decoder_stop(
+                transceiver.receiver,
+                lambda thread, waiting: self._detached.append((thread, waiting)),
+            )
 
-        RTCPeerConnection.close() would join it on the event loop (see
-        _detach_decoder). Here the wait for it runs in the executor.
+    async def _async_stop_decoder(self) -> str:
+        """End aiortc's decoder threads without the event loop waiting.
+
+        RTCPeerConnection.close() would join them on the event loop (see
+        guard_decoder_stop). They are stopped here first, and the wait for
+        them, and for any that aiortc stopped earlier by itself, runs in
+        the executor.
 
         Returns what to say about it in a report of a slow close.
         """
-        thread, waiting = _detach_decoder(self._receiver)
-        if thread is None:
+        for transceiver in self._pc.getTransceivers():
+            stop = getattr(transceiver.receiver, "__dict__", {}).get(_STOP_DECODER)
+            if stop is not None:  # ours: an unguarded one is left to aiortc
+                stop()
+        detached, self._detached = self._detached, []
+        if not detached:
             return ""
 
         def join() -> float:
             # Timed here: the event loop may be held up by something else
             began = time.monotonic()
-            thread.join(DECODER_STOP_TIMEOUT)
+            for thread, _ in detached:
+                thread.join(max(0.0, began + DECODER_STOP_TIMEOUT - time.monotonic()))
             return time.monotonic() - began
 
         took = await asyncio.get_running_loop().run_in_executor(None, join)
-        if thread.is_alive():
+        # A thread that is still busy ends by itself when its picture is
+        # done; nothing of this session is left for it to touch.
+        if any(thread.is_alive() for thread, _ in detached):
             text = f"decoder still busy after {took:.1f} s"
         else:
             text = f"decoder {took:.1f} s"
+        waiting = sum(count for _, count in detached)
         if waiting:
             text += (
                 f", {waiting} picture{'' if waiting == 1 else 's'} "

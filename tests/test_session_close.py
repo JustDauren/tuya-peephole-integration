@@ -12,62 +12,109 @@ import logging
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from custom_components.tuya_peephole import webrtc_session as ws
+from custom_components.tuya_peephole.live_session import _DecoderQueue
 from custom_components.tuya_peephole.snapshot import SnapshotSession
 
 _THREAD = "_RTCRtpReceiver__decoder_thread"
-_QUEUE = "_RTCRtpReceiver__decoder_queue"
+_STOP = "_RTCRtpReceiver__stop_decoder"
 
 
-class _Receiver:
-    """The two private fields of aiortc's receiver that closing touches."""
+class _Thread(threading.Thread):
+    """Remembers which threads waited for it."""
 
-    def __init__(self, per_picture: float, pictures: int) -> None:
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.joined_from: list[int] = []
+
+    def join(self, timeout=None) -> None:
+        self.joined_from.append(threading.get_ident())
+        super().join(timeout)
+
+
+class RTCRtpReceiver:
+    """The part of aiortc's receiver that stops its decoder thread.
+
+    Named like aiortc's class so that the private names come out the same:
+    every way aiortc stops the decoder goes through self.__stop_decoder().
+    """
+
+    def __init__(self, per_picture: float, pictures: int, pending=None) -> None:
         self.decoded = 0
+        self.per_picture = per_picture
         self.release = threading.Event()
-        pending: queue.Queue = queue.Queue()
+        self.__decoder_queue = queue.Queue() if pending is None else pending
         for number in range(pictures):
-            pending.put(("codec", number))
+            self.__decoder_queue.put(("codec", number))
+        self.__decoder_thread = _Thread(target=self._worker, daemon=True)
+        self.thread = self.__decoder_thread
+        self.__decoder_thread.start()
 
-        def worker() -> None:  # the shape of aiortc's decoder_worker
-            while True:
-                task = pending.get()
-                if task is None:
-                    return
-                self.release.wait(per_picture)
-                self.decoded += 1
+    def _worker(self) -> None:  # the shape of aiortc's decoder_worker
+        source = self.__decoder_queue
+        get = source._frames.get if isinstance(source, _DecoderQueue) else source.get
+        while True:
+            task = get()
+            if task is None:
+                return
+            self.release.wait(self.per_picture)
+            self.decoded += 1
 
-        thread = threading.Thread(target=worker, daemon=True)
-        setattr(self, _QUEUE, pending)
-        setattr(self, _THREAD, thread)
-        thread.start()
+    async def stop(self) -> None:  # from RTCPeerConnection.close()
+        self.__stop_decoder()
+
+    def _handle_disconnect(self) -> None:  # from the DTLS transport
+        self.__stop_decoder()
+
+    def handle_bye(self) -> None:  # aiortc 1.14 on an RTCP BYE
+        self.__stop_decoder()
+
+    def __stop_decoder(self) -> None:
+        if self.__decoder_thread:
+            self.__decoder_queue.put(None)
+            self.__decoder_thread.join()
+            self.__decoder_thread = None
+
+
+def _receiver(per_picture: float, pictures: int, pending=None) -> RTCRtpReceiver:
+    return RTCRtpReceiver(per_picture, pictures, pending)
 
 
 class _PeerConnection:
-    """Closes the way aiortc does: it joins the decoder on the event loop."""
+    """Closes the way aiortc does: every receiver stops its decoder."""
 
-    def __init__(self, receiver: object) -> None:
-        self._receiver = receiver
+    def __init__(self, *receivers: object) -> None:
+        self._receivers = receivers
         self.closed = False
 
+    def getTransceivers(self) -> list:  # aiortc's name
+        return [SimpleNamespace(receiver=receiver) for receiver in self._receivers]
+
     async def close(self) -> None:
-        thread = getattr(self._receiver, _THREAD, None)
-        if thread:
-            getattr(self._receiver, _QUEUE).put(None)
-            thread.join()
-            setattr(self._receiver, _THREAD, None)
+        for receiver in self._receivers:
+            stop = getattr(receiver, "stop", None)
+            if stop is not None:
+                await stop()
         self.closed = True
 
 
-def _session(coordinator, receiver: object) -> SnapshotSession:
+def _session(coordinator, *receivers: object) -> SnapshotSession:
     coordinator.mqtt_client = None
     session = SnapshotSession(coordinator)
-    session._receiver = receiver
-    session._pc = _PeerConnection(receiver)
+    session._receiver = receivers[0]
+    session._pc = _PeerConnection(*receivers)
+    session._guard_decoders()
     return session
+
+
+def _loop_never_joined(*receivers: RTCRtpReceiver) -> bool:
+    """No decoder thread was waited for from this (the event loop's) thread."""
+    me = threading.get_ident()
+    return all(me not in receiver.thread.joined_from for receiver in receivers)
 
 
 async def _longest_stall(action) -> float:
@@ -99,13 +146,14 @@ async def _longest_stall(action) -> float:
 async def test_close_does_not_stop_the_event_loop_for_a_decoder_that_is_behind(
     mock_recording_coordinator,
 ) -> None:
-    receiver = _Receiver(per_picture=0.1, pictures=20)  # two seconds of work
-    thread = getattr(receiver, _THREAD)
+    receiver = _receiver(per_picture=0.1, pictures=20)  # two seconds of work
+    thread = receiver.thread
     session = _session(mock_recording_coordinator, receiver)
 
     began = time.monotonic()
     stall = await _longest_stall(session.async_stop)
 
+    assert _loop_never_joined(receiver)
     assert stall < 0.5
     # The pictures nobody will look at are dropped, not decoded
     assert time.monotonic() - began < 1.0
@@ -120,7 +168,7 @@ async def test_a_slow_close_says_where_the_time_went(
     mock_recording_coordinator, monkeypatch, caplog
 ) -> None:
     monkeypatch.setattr(ws, "SLOW_CLOSE", 0.1)
-    receiver = _Receiver(per_picture=1.0, pictures=5)
+    receiver = _receiver(per_picture=1.0, pictures=5)
     session = _session(mock_recording_coordinator, receiver)
     await asyncio.sleep(0.05)  # the decoder is inside its first picture
 
@@ -138,7 +186,7 @@ async def test_a_slow_close_says_where_the_time_went(
 async def test_a_quick_close_writes_nothing(
     mock_recording_coordinator, caplog
 ) -> None:
-    receiver = _Receiver(per_picture=0.0, pictures=0)
+    receiver = _receiver(per_picture=0.0, pictures=0)
     session = _session(mock_recording_coordinator, receiver)
 
     with caplog.at_level(logging.INFO, logger=ws.__name__):
@@ -154,8 +202,8 @@ async def test_close_gives_up_on_a_decoder_that_does_not_stop(
 ) -> None:
     monkeypatch.setattr(ws, "SLOW_CLOSE", 0.1)
     monkeypatch.setattr(ws, "DECODER_STOP_TIMEOUT", 0.15)
-    receiver = _Receiver(per_picture=30, pictures=3)  # stuck in one picture
-    thread = getattr(receiver, _THREAD)
+    receiver = _receiver(per_picture=30, pictures=3)  # stuck in one picture
+    thread = receiver.thread
     session = _session(mock_recording_coordinator, receiver)
     await asyncio.sleep(0.05)
 
@@ -164,6 +212,7 @@ async def test_close_gives_up_on_a_decoder_that_does_not_stop(
             began = time.monotonic()
             stall = await _longest_stall(session.async_stop)
         assert time.monotonic() - began < 3.0
+        assert _loop_never_joined(receiver)
         assert stall < 0.5
         assert session._pc.closed
         assert thread.is_alive()
@@ -176,39 +225,93 @@ async def test_close_gives_up_on_a_decoder_that_does_not_stop(
 
 
 @pytest.mark.asyncio
-async def test_a_lost_connection_does_not_join_the_decoder_on_the_event_loop() -> None:
-    """aiortc stops the decoder from its transport when the camera hangs up
-    or the connection drops, before the session's own close runs."""
-    receiver = _Receiver(per_picture=0.1, pictures=20)
-    thread = getattr(receiver, _THREAD)
-    calls = []
-
-    def aiortc_handle_disconnect() -> None:  # the shape of aiortc's
-        calls.append("original")
-        worker = getattr(receiver, _THREAD)
-        if worker:
-            getattr(receiver, _QUEUE).put(None)
-            worker.join()
-            setattr(receiver, _THREAD, None)
-
-    receiver._handle_disconnect = aiortc_handle_disconnect
-    assert ws.guard_decoder_stop(receiver)
+@pytest.mark.parametrize("way", ["_handle_disconnect", "handle_bye", "stop"])
+async def test_no_way_aiortc_stops_the_decoder_joins_it_on_the_event_loop(
+    mock_recording_coordinator, monkeypatch, caplog, way
+) -> None:
+    """aiortc stops the decoder by itself too: from its transport when the
+    connection drops, on an RTCP BYE (1.14), and from the close() it starts
+    on its own when the last transport has closed. The session's close runs
+    only afterwards, and still accounts for the thread."""
+    monkeypatch.setattr(ws, "SLOW_CLOSE", 0.0)
+    receiver = _receiver(per_picture=0.1, pictures=20)
+    session = _session(mock_recording_coordinator, receiver)
 
     began = time.monotonic()
-    receiver._handle_disconnect()
+    stopped = getattr(receiver, way)()
+    if asyncio.iscoroutine(stopped):
+        await stopped
 
     assert time.monotonic() - began < 0.5
-    assert calls == ["original"]
+    assert _loop_never_joined(receiver)
     assert getattr(receiver, _THREAD) is None
-    await asyncio.get_running_loop().run_in_executor(None, thread.join, 2)
-    assert not thread.is_alive() and receiver.decoded <= 2
+
+    with caplog.at_level(logging.INFO, logger=ws.__name__):
+        await session.async_stop()
+    assert _loop_never_joined(receiver)
+    assert not receiver.thread.is_alive() and receiver.decoded <= 2
+    lines = [r.getMessage() for r in caplog.records if "closing took" in r.message]
+    assert len(lines) == 1 and "pictures were waiting for it" in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_the_audio_decoder_is_not_joined_on_the_event_loop_either(
+    mock_recording_coordinator,
+) -> None:
+    """With the data channel the offer has an audio receiver too."""
+    audio = _receiver(per_picture=0.1, pictures=20)
+    video = _receiver(per_picture=0.1, pictures=20)
+    session = _session(mock_recording_coordinator, video, audio)
+
+    stall = await _longest_stall(session.async_stop)
+
+    assert _loop_never_joined(video, audio)
+    assert stall < 0.5
+    assert not video.thread.is_alive() and not audio.thread.is_alive()
+    assert session._pc.closed
+
+
+@pytest.mark.asyncio
+async def test_the_live_view_queue_is_closed_without_a_join_on_the_event_loop(
+    mock_recording_coordinator,
+) -> None:
+    """The live view puts its own queue in aiortc's place."""
+    tap = _DecoderQueue(lambda unit: None)
+    receiver = _receiver(per_picture=0.0, pictures=0, pending=tap)
+    session = _session(mock_recording_coordinator, receiver)
+
+    await session.async_stop()
+
+    assert _loop_never_joined(receiver)
+    assert not receiver.thread.is_alive()
+    assert tap._closed
+
+
+@pytest.mark.asyncio
+async def test_a_guard_that_fails_leaves_the_stop_to_aiortc(
+    mock_recording_coordinator, monkeypatch, caplog
+) -> None:
+    """The guard must never be the reason a decoder is not stopped."""
+    receiver = _receiver(per_picture=0.0, pictures=0)
+    _session(mock_recording_coordinator, receiver)
+
+    def broken(_receiver):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ws, "_detach_decoder", broken)
+    with caplog.at_level(logging.WARNING, logger=ws.__name__):
+        receiver._handle_disconnect()
+
+    assert not receiver.thread.is_alive()  # aiortc's own stop ran
+    assert getattr(receiver, _THREAD) is None
+    assert [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
 @pytest.mark.asyncio
 async def test_close_is_finished_even_if_cancelled_while_the_decoder_ends(
     mock_recording_coordinator,
 ) -> None:
-    receiver = _Receiver(per_picture=0.4, pictures=3)
+    receiver = _receiver(per_picture=0.4, pictures=3)
     session = _session(mock_recording_coordinator, receiver)
     await asyncio.sleep(0.05)
 
@@ -219,6 +322,7 @@ async def test_close_is_finished_even_if_cancelled_while_the_decoder_ends(
         await closing
 
     assert session._pc.closed
+    assert _loop_never_joined(receiver)
 
 
 @pytest.mark.asyncio
@@ -282,12 +386,12 @@ def test_an_aiortc_without_the_known_fields_is_reported_once(
 
 def test_a_known_aiortc_is_not_reported(monkeypatch, caplog) -> None:
     monkeypatch.setattr(ws, "_UNKNOWN_AIORTC_REPORTED", set())
-    receiver = _Receiver(per_picture=0.0, pictures=0)
-    receiver._handle_disconnect = lambda: None
+    receiver = _receiver(per_picture=0.0, pictures=0)
 
     with caplog.at_level(logging.WARNING, logger=ws.__name__):
         assert ws.guard_decoder_stop(receiver)
 
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
-    getattr(receiver, _QUEUE).put(None)
-    getattr(receiver, _THREAD).join(2)
+    getattr(receiver, _STOP)()
+    receiver.thread.join(2)
+    assert not receiver.thread.is_alive()
