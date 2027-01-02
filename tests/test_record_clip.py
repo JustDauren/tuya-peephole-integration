@@ -667,11 +667,13 @@ async def test_many_lone_pictures_do_not_add_up_to_video(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("late", [0, 1])
 async def test_one_burst_and_then_nothing_is_a_failed_recording(
-    coord, tmp_path, monkeypatch
+    coord, tmp_path, monkeypatch, late
 ):
-    """Eight pictures arrive at one moment and nothing follows. Counted one
-    by one they would pass for video; the file would play an instant."""
+    """Eight pictures arrive at one moment and nothing follows, or one more
+    picture after a hole. Counted one by one they would pass for video; the
+    file would play an instant."""
     monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
     monkeypatch.setattr(recorder, "STEP", 0.01)
     path = tmp_path / "burst.mp4"
@@ -680,8 +682,14 @@ async def test_one_burst_and_then_nothing_is_a_failed_recording(
     await _until(lambda: coord.sessions)
     for _ in range(8):
         coord.sessions[0].send(0)
+    for _ in range(late):
+        await asyncio.sleep(0.2)
+        coord.sessions[0].send(0)
     data = await _event(coord, EVENT_RECORDING_FAILED)
-    assert data == {"path": str(path), "reason": "Video stopped after 8 pictures"}
+    assert data == {
+        "path": str(path),
+        "reason": f"Video stopped after {8 + late} pictures",
+    }
     assert list(tmp_path.iterdir()) == []
     await live.async_shutdown()
 
@@ -717,7 +725,9 @@ def test_video_that_arrives_in_bursts_after_stalls_is_a_recording(mock_hass):
     ]
     clip = recorder.Clip(mock_hass, "/media/clip.mp4", 20, 10, history)
     assert clip._hole >= recorder.MIN_VIDEO
-    assert clip._video_held() >= recorder.MIN_VIDEO
+    # Each burst after a stall stands for its seven steps; the first one,
+    # with no stall before it in the history, for no more than it took
+    assert clip._video == pytest.approx(15 * 7 * recorder.PICTURE + 0.035)
 
 
 def test_one_burst_and_nothing_after_it_is_not_a_second_of_video(mock_hass):
@@ -725,7 +735,40 @@ def test_one_burst_and_nothing_after_it_is_not_a_second_of_video(mock_hass):
     them, are an eighth of a second in the file, however many they are."""
     history = [replace(_PICTURES[0], time=picture * 0.005) for picture in range(26)]
     clip = recorder.Clip(mock_hass, "/media/clip.mp4", 1, 10, history)
-    assert clip._video_held() == pytest.approx(0.125)
+    assert clip._video == pytest.approx(0.125)
+
+
+def test_a_lone_picture_long_after_a_burst_adds_no_video(mock_hass):
+    """Nor does a picture five seconds later make the burst a second of
+    video: the time between them is a hole."""
+    history = [replace(_PICTURES[0], time=picture * 0.005) for picture in range(26)]
+    history.append(replace(_PICTURES[0], time=5.125))
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 6, 10, history)
+    assert clip._video == pytest.approx(0.125)
+    assert clip._hole == pytest.approx(5.0)
+
+
+def test_held_up_pictures_stand_for_no_more_than_the_stall_before_them(mock_hass):
+    """Sixty pictures handed over at once after a stall of 1.2 seconds are
+    1.2 seconds of video, not 2.4."""
+    history = [replace(_PICTURES[0], time=0.0)]
+    history += [replace(_PICTURES[0], time=1.2 + n * 0.001) for n in range(60)]
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 6, 10, history)
+    assert clip._video == pytest.approx(1.2 + 0.059)
+
+
+def test_a_clip_started_over_counts_its_video_from_nothing(mock_hass):
+    """The camera came back with another format and the clip starts over
+    from that picture. The stall its discarded history ended with is no
+    stall before the new pictures."""
+    history = [replace(_PICTURES[0], time=0.0), replace(_PICTURES[1], time=1.2)]
+    clip = recorder.Clip(mock_hass, "/media/clip.mp4", 1.3, 10, history)
+    changed = (b"changed",)
+    clip.feed(replace(_PICTURES[0], config=changed, time=2.0))
+    for n in range(1, 26):
+        clip.feed(replace(_PICTURES[1], config=changed, time=2.0 + n * 0.005))
+    assert clip._pictures == 26
+    assert clip._video == pytest.approx(0.125)
 
 
 def test_a_cold_clip_past_its_wait_for_a_keyframe_cannot_be_extended(mock_hass):

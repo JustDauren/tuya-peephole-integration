@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from itertools import pairwise
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -25,9 +24,10 @@ MIN_VIDEO = 1.0
 STEP = 0.2
 # A step shorter than this counts as this much. Pictures are timed by their
 # arrival, and those held up on the way (a reliable channel on weak Wi-Fi)
-# arrive all at once: each of them is still a picture of video. In all, a
-# clip holds no more video than the time from its first picture to its
-# last, which is what the file plays.
+# arrive all at once: each of them is still a picture of video. They can
+# have been held up only for as long as the hole before them lasted, so
+# the pictures between two holes stand for no more than that hole and the
+# time they took to arrive.
 PICTURE = 0.04
 # When the video stops before the clip ends, the file ends this long after
 # the last picture instead of holding it for the seconds that are missing.
@@ -68,11 +68,14 @@ class Clip:
         self._need_key = self._cold or resume_at_keyframe
         self._finalizing = False
         self._first = history[0] if history else None
-        self._last = history[-1].time if history else None  # newest picture
+        self._last: float | None = None  # newest picture
         self._pictures = len(history)
-        self._video = sum(_video(b.time - a.time) for a, b in pairwise(history))
-        # Longest time without a picture
-        self._hole = max((b.time - a.time for a, b in pairwise(history)), default=0.0)
+        self._video = 0.0  # seconds of it, see _note()
+        self._hole = 0.0  # longest time without a picture
+        self._run = 0.0  # video counted since the last hole
+        self._room = 0.0  # the most that it can be
+        for unit in history:
+            self._note(unit.time)
         self._end = now + duration
         if self._first is not None:
             self._end = min(self._end, self._first.time + MAX_DURATION)
@@ -103,11 +106,21 @@ class Clip:
             self._end = min(self._end, self._first.time + MAX_DURATION)
         return True
 
-    def _video_held(self) -> float:
-        """Seconds of video in the clip, as counted and as the file plays."""
-        if self._first is None or self._last is None:
-            return 0.0
-        return min(self._video, self._last - self._first.time)
+    def _note(self, time: float) -> None:
+        """Count the video and the holes up to the picture that came at `time`."""
+        if self._last is not None:
+            step = time - self._last
+            self._hole = max(self._hole, step)
+            if step >= MIN_VIDEO:
+                # A hole. What comes after it may have been held up for as
+                # long as it lasted.
+                self._run, self._room = 0.0, step
+            else:
+                self._room += max(step, 0.0)
+                run = min(self._run + _video(step), self._room)
+                self._video += run - self._run
+                self._run = run
+        self._last = time
 
     def fail(self, reason: str) -> None:
         """Wake the writer for an orderly abort, including during unload."""
@@ -141,7 +154,7 @@ class Clip:
             self._history = []  # not yet written, or already in the file
             self._last = None
             self._pictures = 0
-            self._video = self._hole = 0.0
+            self._video = self._hole = self._run = self._room = 0.0
             self._first = unit
             self._end = max(self._end, unit.time + self._duration)
         if self._need_key and not unit.keyframe:
@@ -153,10 +166,7 @@ class Clip:
             self.fail("Recording writer fell behind")
             return
         self._pending.append(unit)
-        if self._last is not None:
-            self._video += _video(unit.time - self._last)
-            self._hole = max(self._hole, unit.time - self._last)
-        self._last = unit.time
+        self._note(unit.time)
         self._pictures += 1
         self._changed.set()
 
@@ -219,8 +229,7 @@ class Clip:
             assert first is not None
             end = self._end
             last = first.time if self._last is None else self._last
-            held = self._video_held()
-            if held < MIN_VIDEO and max(self._hole, end - last) >= MIN_VIDEO:
+            if self._video < MIN_VIDEO and max(self._hole, end - last) >= MIN_VIDEO:
                 count = self._pictures
                 self.fail(
                     f"Video stopped after {count} picture{'' if count == 1 else 's'}"
