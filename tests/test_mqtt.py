@@ -418,6 +418,33 @@ class TestTuyaMQTTClientConnect:
         assert client.is_connected is False
 
     @pytest.mark.asyncio
+    async def test_a_client_connects_once(self, mock_hass_with_loop) -> None:
+        """What is left of an attempt (a connect() still in its thread, a late
+        callback of its paho client) acts on this object's state. A second
+        attempt on the same object could be ended by it, so there is none:
+        the owner makes a new client for every attempt."""
+        from custom_components.tuya_peephole.mqtt import TuyaMQTTClient
+
+        attempt = {
+            "broker": "broker.example",
+            "port": 8883,
+            "client_id": "web_test_msid",
+            "username": "web_test_msid",
+            "password": "testpass",
+        }
+        client = TuyaMQTTClient(mock_hass_with_loop)
+        client._connected = MagicMock()
+        client._connected.wait = AsyncMock()
+        with patch(
+            "custom_components.tuya_peephole.mqtt.mqtt.Client",
+            return_value=MagicMock(),
+        ) as paho_class:
+            await client.async_connect(**attempt)
+            with pytest.raises(RuntimeError, match="connects once"):
+                await client.async_connect(**attempt)
+        assert paho_class.call_count == 1  # the second attempt touched nothing
+
+    @pytest.mark.asyncio
     async def test_connection_the_broker_never_confirms_is_closed(
         self, mock_hass_with_loop, monkeypatch
     ) -> None:

@@ -40,7 +40,8 @@ class TuyaMQTTClient:
     broker's certificate and name. verify_tls=False, for a broker with a
     self-signed certificate, is the owner's explicit choice and never a
     fallback. paho never reconnects by itself: a lost connection is
-    reported to the owner, which makes a new one with a new client.
+    reported to the owner, which makes a new one with a new client. One
+    object makes one attempt to connect.
     """
 
     def __init__(self, hass: HomeAssistant, verify_tls: bool = True) -> None:
@@ -64,6 +65,7 @@ class TuyaMQTTClient:
         # The connection ended before the broker had accepted it
         self._refused = asyncio.Event()
         self._refusal: str | None = None
+        self._attempted = False
         self._misc_task: asyncio.Task[None] | None = None
 
         # User-provided callbacks
@@ -259,7 +261,15 @@ class TuyaMQTTClient:
 
         Raises:
             TuyaApiError: If connection times out or fails.
+            RuntimeError: On a second attempt with the same object.
         """
+        if self._attempted:
+            # What is left of the first attempt (a connect() still in its
+            # thread, a late callback of its paho client) acts on this
+            # object's state and could end the second one.
+            raise RuntimeError("A TuyaMQTTClient connects once: make a new one")
+        self._attempted = True
+
         # Recreate client with correct client_id (avoid mutating private attrs)
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
