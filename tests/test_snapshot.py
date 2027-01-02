@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
+import re
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -289,6 +292,47 @@ class TestAsyncCaptureSnapshot:
             await snapshot.async_capture_snapshot(coord)
 
         assert coord.live_stream.note_other_video.called is (frame is not None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slow", [True, False])
+    async def test_a_slow_jpeg_is_reported_with_where_the_time_went(
+        self, mock_recording_coordinator, caplog, monkeypatch, slow
+    ) -> None:
+        """The first snapshot after a restart of Home Assistant came back
+        eleven seconds after its picture had arrived. The log must tell the
+        encoder's own time from the wait for a thread or for the event loop."""
+        from custom_components.tuya_peephole import snapshot
+
+        monkeypatch.setattr(snapshot, "SLOW_JPEG", 0.05 if slow else 60.0)
+
+        def encode(frame) -> bytes:
+            time.sleep(0.1)
+            return b"jpeg"
+
+        frame = MagicMock(width=640, height=480)
+        _, patcher = self._patch_session(frame=frame)
+        with (
+            patcher,
+            patch.object(snapshot, "frame_to_jpeg", encode),
+            caplog.at_level(logging.INFO, logger=snapshot.__name__),
+        ):
+            image = await snapshot.async_capture_snapshot(mock_recording_coordinator)
+
+        assert image == b"jpeg"
+        lines = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.INFO and "JPEG" in record.getMessage()
+        ]
+        if slow:
+            assert len(lines) == 1
+            assert re.fullmatch(
+                r"Snapshot: the JPEG took 0\.\d s, 0\.\d s of it in the encoder "
+                r"\(the rest waiting for a thread or the event loop\)",
+                lines[0],
+            )
+        else:
+            assert lines == []
 
     @pytest.mark.asyncio
     async def test_capture_session_fails_to_start(

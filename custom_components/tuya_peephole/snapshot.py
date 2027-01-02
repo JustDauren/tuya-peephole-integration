@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from .const import (
@@ -155,6 +156,17 @@ def frame_to_jpeg(frame: Any) -> bytes:
     return buf.getvalue()
 
 
+# A JPEG that takes this long is worth a line in the log
+SLOW_JPEG = 1.0
+
+
+def _timed_jpeg(frame: Any) -> tuple[bytes, float]:
+    """frame_to_jpeg(), and the seconds it took in its own thread."""
+    began = time.monotonic()
+    image = frame_to_jpeg(frame)
+    return image, time.monotonic() - began
+
+
 async def async_capture_snapshot(
     coordinator: TuyaPeepholeCoordinator,
 ) -> bytes | None:
@@ -249,7 +261,20 @@ async def _async_capture_from_stream(
             "Snapshot: no video frame received in %d attempts", SNAPSHOT_ATTEMPTS
         )
         return None
-    image = await coordinator.hass.async_add_executor_job(frame_to_jpeg, frame)
+    began = time.monotonic()
+    image, encoding = await coordinator.hass.async_add_executor_job(
+        _timed_jpeg, frame
+    )
+    took = time.monotonic() - began
+    if took >= SLOW_JPEG:
+        # The session's own line ends before this. Tells a slow first use
+        # of the encoder from a Home Assistant that is busy starting up.
+        _LOGGER.info(
+            "Snapshot: the JPEG took %.1f s, %.1f s of it in the encoder "
+            "(the rest waiting for a thread or the event loop)",
+            took,
+            encoding,
+        )
     _LOGGER.debug(
         "Snapshot captured: %dx%d, %d bytes",
         frame.width,
