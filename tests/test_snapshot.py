@@ -69,6 +69,25 @@ class TestSnapshotSessionFrames:
         await session._async_close_media()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("frames", [["frame0", "frame1"], []])
+    async def test_a_decoded_picture_comes_between_two_live_sessions(
+        self, mock_recording_coordinator, frames
+    ) -> None:
+        """The session limit is learned from two live sessions in a row that
+        went silent at one age. A snapshot's own session that decoded a
+        picture is a session with video between them, whatever becomes of
+        the snapshot afterwards: the live view is told at that picture."""
+        from custom_components.tuya_peephole.snapshot import SnapshotSession
+
+        coord = mock_recording_coordinator
+        session = SnapshotSession(coord)
+        await session._async_on_video_track(_FakeTrack(frames))
+        await session._frame_ready.wait()
+
+        assert coord.live_stream.note_other_video.call_count == bool(frames)
+        await session._async_close_media()
+
+    @pytest.mark.asyncio
     async def test_short_stream_returns_last_frame(
         self, mock_recording_coordinator
     ) -> None:
@@ -275,23 +294,6 @@ class TestAsyncCaptureSnapshot:
         coord.async_wake_camera.assert_awaited_once_with(force=True)
         coord.async_prepare_webrtc_config.assert_awaited_once()
         session.async_stop.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("frame", [MagicMock(width=640, height=480), None])
-    async def test_a_snapshot_with_a_picture_comes_between_two_live_sessions(
-        self, mock_recording_coordinator, frame
-    ) -> None:
-        """The session limit is learned from two live sessions in a row that
-        went silent at one age. A snapshot's own session that brought a
-        picture is a session with video between them: the live view is told."""
-        from custom_components.tuya_peephole import snapshot
-
-        coord = mock_recording_coordinator
-        _, patcher = self._patch_session(frame=frame)
-        with patcher, patch.object(snapshot, "frame_to_jpeg", return_value=b"jpeg"):
-            await snapshot.async_capture_snapshot(coord)
-
-        assert coord.live_stream.note_other_video.called is (frame is not None)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("slow", [True, False])

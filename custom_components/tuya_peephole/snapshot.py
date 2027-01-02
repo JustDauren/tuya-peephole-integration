@@ -88,6 +88,8 @@ class SnapshotSession(ServerWebRTCSession):
                 self._latest_frame = frame
                 if self._first_decoded is None:
                     self._first_decoded = asyncio.get_running_loop().time()
+                    # A session with video, whatever becomes of the snapshot
+                    self._coordinator.live_stream.note_other_video()
                 count += 1
                 if count > SNAPSHOT_SKIP_FRAMES:
                     self._frame_ready.set()
@@ -242,7 +244,6 @@ async def _async_capture_from_stream(
             finally:
                 await session.async_stop()
             if frame is not None:
-                coordinator.live_stream.note_other_video()
                 break
             _LOGGER.debug(
                 "Snapshot: no video frame (attempt %d of %d, relays: %s)",
