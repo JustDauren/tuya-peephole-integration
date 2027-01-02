@@ -380,6 +380,36 @@ def test_lost_packet_while_the_timestamp_stands_still() -> None:
     assert sum(counts) == 6  # the second GOP
 
 
+def test_give_up_on_an_emptied_buffer_does_not_raise() -> None:
+    """Skipping a gap can empty the buffer while the timestamp stands still.
+    aiortc's feedback task calls give_up() ten times a second, also before
+    the next packet arrives: an exception there ends the task, and with it
+    the retransmission requests for the rest of the connection."""
+    if not hasattr(jitterbuffer.JitterBuffer, "give_up"):
+        pytest.skip("aiortc before 1.17 has no give_up()")
+    buffer = _hole_skipping_buffer()
+
+    def add(seq: int) -> None:
+        packet = rtp.RtpPacket(
+            payload_type=99, marker=0, sequence_number=seq, timestamp=1552369069
+        )
+        packet._data = b"x"
+        buffer.add(packet)
+
+    add(100)
+    add(102)  # 101 never arrives
+    buffer._test_clock.now += 0.5
+    add(103)
+    buffer._test_clock.now += 1.0
+    add(104)  # the gap is skipped; no picture after it had ended
+    assert buffer._origin is None
+
+    assert buffer.give_up(1552369069 + 90000) == (False, [])
+
+    add(105)  # the next packet starts the buffer again
+    assert buffer._origin == 105
+
+
 @pytest.mark.usefixtures("patched")
 def test_buffer_accepts_aiortc_extra_add_arguments() -> None:
     """Newer aiortc calls jitter_buffer.add(packet, retransmitted=...); the

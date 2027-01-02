@@ -329,6 +329,17 @@ def make_hole_skipping_jitter_buffer(
             if self.smart_remove(gap + 1):
                 self._origin = None  # everything dropped; reseed on next add
 
+        def give_up(self, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            """aiortc 1.17+ calls this from a timer, also between packets.
+
+            After _tuya_skip_gap emptied the buffer there is no origin until
+            the next packet, and the stock method would raise on it, ending
+            the receiver's feedback task for the rest of the connection.
+            """
+            if self._origin is None:
+                return False, []
+            return super().give_up(*args, **kwargs)
+
         def add(self, packet: Any, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
             if on_packet is not None:
                 on_packet()
