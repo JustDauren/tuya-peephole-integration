@@ -192,7 +192,8 @@ class LiveStream:
         self._video_seconds = 0.0  # how long the last connection gave pictures
         # Seconds of video after which the camera ended a session by itself
         self._session_limit: float | None = None  # seen twice in a row
-        self._limit_candidate: float | None = None  # seen once
+        # Seen once, by the last session that had video
+        self._limit_candidate: float | None = None
         self._busy = False  # the camera refused the last call as too early
         self._transport = DEFAULT_VIDEO_TRANSPORT
         self._use_channel = False  # what "auto" asks for next
@@ -373,24 +374,22 @@ class LiveStream:
             self._async_record(clip), "tuya_peephole record clip"
         )
 
-    def _note_video_age(self, video_age: float) -> None:
-        """A session that went on past an odd stop's age: no limit there."""
-        candidate = self._limit_candidate
-        if candidate is not None and video_age > candidate + LIVE_LIMIT_WINDOW:
-            self._limit_candidate = None
-
-    def _note_silent_end(self, video_age: float) -> None:
+    def _note_silent_end(self, video_age: float, previous: float | None) -> None:
         """Learn the camera's session limit from silences that were waited out.
 
-        Two sessions in a row that went silent at the same age set it. One
-        that broke off at another age (weak Wi-Fi, a power dip) neither
-        becomes the limit nor erases it, and is forgotten once a later
-        session has gone on past that age. A session cut short at the limit
-        is not counted: it only repeats what is already believed.
+        Two sessions with video in a row that went silent at the same age
+        set it; previous is the age at which the one before this went
+        silent, if it did. One that broke off at another age (weak Wi-Fi, a
+        power dip) neither becomes the limit nor erases it, and counts only
+        for the session right after it: short sessions never outlive it,
+        and it must not wait through them for a second stop that happens to
+        fall at the same age. A join that brought not one video packet is
+        not a session here: it says nothing about how long sessions last. A
+        session cut short at the limit sets nothing: it only repeats what is
+        already believed.
         """
-        candidate = self._limit_candidate
-        if candidate is not None and abs(video_age - candidate) <= LIVE_LIMIT_WINDOW:
-            self._session_limit = (candidate + video_age) / 2
+        if previous is not None and abs(video_age - previous) <= LIVE_LIMIT_WINDOW:
+            self._session_limit = (previous + video_age) / 2
             self._limit_candidate = None
         else:
             self._limit_candidate = video_age
@@ -753,6 +752,9 @@ class LiveStream:
         packets = 0
         last_packet = last_frame = loop.time()
         first_video: float | None = None
+        # The age at which the session with video before this one went
+        # silent; this session confirms it or it is forgotten.
+        previous = self._limit_candidate
         was_awake = delivered = False
         while not session.ended:
             if self._reconnect:
@@ -779,6 +781,7 @@ class LiveStream:
                 last_packet = last_frame = loop.time()
                 if first_video is None:
                     first_video = last_packet
+                    self._limit_candidate = None
                 continue
             now = loop.time()
             count = await session.async_video_packets()
@@ -787,8 +790,8 @@ class LiveStream:
             self._report_video(now)
             if first_video is None and (packets or delivered):
                 first_video = last_packet
+                self._limit_candidate = None
             video_age = 0.0 if first_video is None else last_packet - first_video
-            self._note_video_age(video_age)
             limit = self._session_limit
             at_limit = (
                 limit is not None and abs(video_age - limit) <= LIVE_LIMIT_WINDOW
@@ -824,7 +827,7 @@ class LiveStream:
                     and not at_limit
                     and video_age >= LIVE_LIMIT_MIN
                 ):
-                    self._note_silent_end(video_age)
+                    self._note_silent_end(video_age, previous)
                 break
         else:
             if self._delivery is not None:

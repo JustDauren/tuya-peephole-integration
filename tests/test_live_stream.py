@@ -729,34 +729,58 @@ def test_the_limit_takes_two_sessions_in_a_row_and_one_odd_one_does_not_undo_it(
     """One session that broke off early (weak Wi-Fi, a power dip) must
     neither become the limit nor erase the one that was seen twice."""
     live = coordinator.live_stream
-    live._note_silent_end(369.0)
+    live._note_silent_end(369.0, None)
     assert live._session_limit is None  # once is not a habit
-    live._note_silent_end(372.0)
+    assert live._limit_candidate == 369.0
+    live._note_silent_end(372.0, 369.0)
     assert live._session_limit == pytest.approx(370.5)
 
-    live._note_silent_end(99.0)  # the odd one
+    live._note_silent_end(99.0, None)  # the odd one
     assert live._session_limit == pytest.approx(370.5)
-    live._note_silent_end(371.0)  # not a second odd one at that age
+    live._note_silent_end(240.0, 99.0)  # the camera's limit really changed
     assert live._session_limit == pytest.approx(370.5)
-
-    live._note_silent_end(240.0)  # the camera's limit really changed
-    live._note_silent_end(243.0)
+    live._note_silent_end(243.0, 240.0)
     assert live._session_limit == pytest.approx(241.5)
 
 
-def test_odd_sessions_with_normal_ones_between_them_do_not_add_up(
-    coordinator,
-) -> None:
-    """Two in a row means in a row: a session that went on past the age of
-    an odd stop shows that the camera's limit is not there."""
-    live = coordinator.live_stream
-    live._note_silent_end(369.0)
-    live._note_silent_end(372.0)
+async def _sessions_in_turn(sessions, videos) -> None:
+    """Sessions one after another: video for so long each, then silence."""
+    for number, seconds in enumerate(videos, 1):
+        await _session_count(sessions, number)
+        if seconds:
+            await _feed(sessions[number - 1], seconds)
+    await _session_count(sessions, len(videos) + 1)
 
-    live._note_silent_end(99.0)  # a Wi-Fi drop
-    live._note_video_age(105.0)  # the next session: still within the window
-    assert live._limit_candidate == 99.0
-    live._note_video_age(110.0)  # and past it
-    assert live._limit_candidate is None
-    live._note_silent_end(103.0)  # another drop, days later
-    assert live._session_limit == pytest.approx(370.5)
+
+@pytest.mark.asyncio
+async def test_a_session_between_two_stops_at_one_age_breaks_the_row(
+    coordinator, sessions, limits, monkeypatch
+) -> None:
+    """Stops after 100, 40 and 104 s are not two in a row at 100 s. Short
+    sessions never outlive an odd stop, so without this it would wait for
+    days for a second stop that happens to fall at the same age."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    live = coordinator.live_stream
+    with live.open():
+        await _sessions_in_turn(sessions, (0.9, 0.1, 0.9))
+        assert live._session_limit is None
+        assert live._limit_candidate == pytest.approx(0.9, abs=0.2)
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_join_that_brought_no_video_does_not_break_the_row(
+    coordinator, sessions, limits, monkeypatch
+) -> None:
+    """A join without video says nothing about how long the camera's
+    sessions last. Were it counted, a camera whose first join after every
+    cut fails would never show its limit."""
+    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    live = coordinator.live_stream
+    with live.open():
+        await _sessions_in_turn(sessions, (0.6, 0, 0.6))
+        assert live._session_limit == pytest.approx(0.6, abs=0.2)
+        assert live._limit_candidate is None
+    await live.async_shutdown()
