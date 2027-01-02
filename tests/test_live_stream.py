@@ -64,6 +64,7 @@ def sessions():
         patch.object(ls, "LiveSession", _FakeSession),
         patch.object(ls, "frame_to_jpeg", lambda frame: f"jpeg-{frame}".encode()),
         patch.object(ls, "LIVE_SILENCE_TIMEOUT", 0.05),
+        patch.object(ls, "LIVE_START_SILENCE_TIMEOUT", 0.05),
         patch.object(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 0.05),
         patch.object(ls, "SNAPSHOT_RELAY_SILENCE_TIMEOUT", 0.05),
         patch.object(ls, "LIVE_IDLE_TIMEOUT", 0.03),
@@ -142,10 +143,28 @@ async def test_reconnects_when_video_stops(coordinator, sessions) -> None:
 
 
 @pytest.mark.asyncio
+async def test_video_that_has_begun_is_not_given_the_time_of_a_start(
+    coordinator, sessions, monkeypatch
+) -> None:
+    """Video that goes on pauses for a second or two. A longer silence is
+    the end of the session, and waiting it out as long as a start only
+    keeps the viewer on a still picture."""
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 10)
+    monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 10)
+    live = coordinator.live_stream
+    _FakeSession.preset = [["a"], ["b"]]
+    with live.open() as viewer:
+        assert await _next(viewer) == b"jpeg-a"
+        assert await _next(viewer) == b"jpeg-b"
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_retries_sooner_when_first_stream_is_silent(
     coordinator, sessions, monkeypatch
 ) -> None:
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 10)
     _FakeSession.preset = [[], ["a"]]
     with coordinator.live_stream.open() as viewer:
         assert await _next(viewer) == b"jpeg-a"
@@ -157,7 +176,9 @@ async def test_retries_sooner_when_first_stream_is_silent(
 async def test_second_silent_stream_gets_more_time(
     coordinator, sessions, monkeypatch
 ) -> None:
-    monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 10)
+    """More than the first one, and more than a pause in video that has
+    begun: on weak Wi-Fi video can take that long to start."""
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 10)
     with coordinator.live_stream.open() as viewer:
         await _until(lambda: len(sessions) == 2)
         await asyncio.sleep(0.15)
@@ -657,6 +678,7 @@ def limits(monkeypatch):
     """
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 2.0)
     monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 2.0)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 2.0)
     monkeypatch.setattr(ls, "LIVE_LIMIT_MIN", 0.3)
     monkeypatch.setattr(ls, "LIVE_LIMIT_WINDOW", 0.25)
     monkeypatch.setattr(ls, "LIVE_LIMIT_SILENCE_TIMEOUT", 0.2)
@@ -761,6 +783,7 @@ async def test_a_session_between_two_stops_at_one_age_breaks_the_row(
     days for a second stop that happens to fall at the same age."""
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
     monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 1.0)
     live = coordinator.live_stream
     with live.open():
         await _sessions_in_turn(sessions, (0.9, 0.1, 0.9))
@@ -778,6 +801,7 @@ async def test_a_join_that_brought_no_video_does_not_break_the_row(
     cut fails would never show its limit."""
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
     monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 1.0)
     live = coordinator.live_stream
     with live.open():
         await _sessions_in_turn(sessions, (0.6, 0, 0.6))
@@ -795,6 +819,7 @@ async def test_a_session_ended_right_after_its_first_packet_breaks_the_row(
     same: the odd stop is not confirmed by the one after."""
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
     monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 1.0)
     live = coordinator.live_stream
     with live.open():
         await _sessions_in_turn(sessions, (0.9,))
@@ -818,6 +843,7 @@ async def test_two_stops_at_one_age_are_learned_with_the_packets_seen_first(
     have been read by then, or no limit would ever be learned."""
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 1.0)
     monkeypatch.setattr(ls, "LIVE_FIRST_SILENCE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ls, "LIVE_START_SILENCE_TIMEOUT", 1.0)
     live = coordinator.live_stream
 
     async def start(session) -> bool:

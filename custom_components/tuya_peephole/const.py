@@ -98,9 +98,14 @@ SNAPSHOT_SKIP_FRAMES = 5  # decoded frames to skip while the stream settles
 # Live view settings
 LIVE_ATTEMPTS = 3  # streams in a row without video before giving up
 LIVE_IDLE_TIMEOUT = 5  # seconds to stay connected after the last viewer left
-# Reconnect when no packets come in for this long. Longer than for snapshots:
-# on weak Wi-Fi video takes ~7 s to start and pauses for several seconds.
-LIVE_SILENCE_TIMEOUT = 15
+# Reconnect when video that has begun sends no packets for this long. Over
+# a day of sessions (on the battery, ordinary Wi-Fi) the longest time
+# between two pictures of a session that went on was under 3 s; every
+# longer silence was the end of the session.
+LIVE_SILENCE_TIMEOUT = 8
+# A stream that has sent nothing yet gets longer: on weak Wi-Fi video
+# takes ~7 s to start.
+LIVE_START_SILENCE_TIMEOUT = 15
 # Give up sooner on the first stream if it never sends any packets, which
 # happens when it is opened just as the camera wakes. Only on the first:
 # later ones wait longer in case the link is just slow.

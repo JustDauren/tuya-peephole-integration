@@ -18,6 +18,7 @@ from .const import (
     LIVE_LIMIT_SILENCE_TIMEOUT,
     LIVE_LIMIT_WINDOW,
     LIVE_SILENCE_TIMEOUT,
+    LIVE_START_SILENCE_TIMEOUT,
     SNAPSHOT_NO_FRAME_TIMEOUT,
     SNAPSHOT_RELAY_SILENCE_TIMEOUT,
     SNAPSHOT_SKIP_FRAMES,
@@ -764,9 +765,12 @@ class LiveStream:
             if session.use_relays
             else LIVE_SILENCE_TIMEOUT
         )
-        start_silence = (
-            LIVE_FIRST_SILENCE_TIMEOUT if first and not session.use_relays else silence
-        )
+        if session.use_relays:
+            start_silence = silence
+        elif first:
+            start_silence = LIVE_FIRST_SILENCE_TIMEOUT
+        else:
+            start_silence = LIVE_START_SILENCE_TIMEOUT
         loop = asyncio.get_running_loop()
         packets = 0
         last_packet = last_frame = loop.time()
