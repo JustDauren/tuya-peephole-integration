@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from itertools import pairwise
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -14,6 +15,15 @@ from .preroll import AccessUnit
 
 COLD_TIMEOUT = 60
 MAX_DURATION = 300
+# A camera on weak power sends its first keyframe and stops. A clip with
+# less video than this, and none for the rest of its time, has failed.
+MIN_VIDEO = 1.0
+# Video is counted picture to picture, and a step longer than this counts
+# as this much: lone pictures seconds apart are not seconds of video.
+STEP = 0.2
+# When the video stops before the clip ends, the file ends this long after
+# the last picture instead of holding it for the seconds that are missing.
+TAIL = 1.0
 # At most one live batch being muxed and one waiting, independent of the
 # initial history (shared references to the bounded ring, never copied).
 MAX_PENDING_BYTES = 8 * 1024 * 1024
@@ -43,6 +53,11 @@ class Clip:
         self._need_key = self._cold or resume_at_keyframe
         self._finalizing = False
         self._first = history[0] if history else None
+        self._last = history[-1].time if history else None  # newest picture
+        self._pictures = len(history)
+        self._video = sum(
+            min(max(b.time - a.time, 0.0), STEP) for a, b in pairwise(history)
+        )
         self._end = now + duration
         if self._first is not None:
             self._end = min(self._end, self._first.time + MAX_DURATION)
@@ -91,6 +106,9 @@ class Clip:
             # clip over from here, as if there had been no history.
             self._restart = self._cold = True
             self._history = []  # not yet written, or already in the file
+            self._last = None
+            self._pictures = 0
+            self._video = 0.0
             self._first = unit
             self._end = max(self._end, unit.time + self._duration)
         if self._need_key and not unit.keyframe:
@@ -102,6 +120,10 @@ class Clip:
             self.fail("Recording writer fell behind")
             return
         self._pending.append(unit)
+        if self._last is not None:
+            self._video += min(max(unit.time - self._last, 0.0), STEP)
+        self._last = unit.time
+        self._pictures += 1
         self._changed.set()
 
     async def _job(self, func: Callable[..., Any], *args: Any) -> Any:
@@ -162,6 +184,16 @@ class Clip:
             first = self._first
             assert first is not None
             end = self._end
+            last = first.time if self._last is None else self._last
+            if self._video < MIN_VIDEO and end - last > max(
+                MIN_VIDEO, (end - first.time) / 2
+            ):
+                count = self._pictures
+                self.fail(
+                    f"Video stopped after {count} picture{'' if count == 1 else 's'}"
+                )
+                return
+            end = min(end, last + TAIL)
             self._finalizing = True
             size = await self._job(writer.finish, end)
         except asyncio.CancelledError:

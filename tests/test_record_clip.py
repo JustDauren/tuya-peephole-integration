@@ -436,3 +436,70 @@ async def test_peer_failure_and_cancellation_share_hangup(mock_recording_coordin
     with pytest.raises(asyncio.CancelledError):
         await owner
     session._pc.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_clip_that_gets_one_picture_and_no_more_fails(
+    coord, tmp_path, monkeypatch
+):
+    """A camera on weak power sends its first keyframe and stops. A file that
+    holds that one picture, stretched over the seconds asked for, is not a
+    recording."""
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    path = tmp_path / "one.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.3, 10)
+    await _until(lambda: coord.sessions)
+    coord.sessions[0].send(0)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Video stopped after 1 picture"}
+    assert list(tmp_path.iterdir()) == []
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_clip_whose_video_stops_early_says_how_much_it_holds(
+    coord, tmp_path, monkeypatch
+):
+    """The event and the file tell the length of the video that is there,
+    not of the time that was asked for."""
+    av = pytest.importorskip("av")
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    monkeypatch.setattr(recorder, "TAIL", 0.02)
+    path = tmp_path / "short.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.6, 10)
+    await _until(lambda: coord.sessions)
+    session = coord.sessions[0]
+    first = session.send(0)
+    await asyncio.sleep(0.1)
+    last = session.send(1)
+    data = await _event(coord, EVENT_RECORDING_SAVED)
+    held = last.time - first.time + 0.02
+    assert held < 0.5
+    assert data["duration"] == pytest.approx(held, abs=0.001)
+    with av.open(str(path)) as clip:
+        assert clip.duration / av.time_base == pytest.approx(held, abs=0.01)
+    await live.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lone_pictures_seconds_apart_are_not_a_recording(
+    coord, tmp_path, monkeypatch
+):
+    """Each new connection to a camera on weak power brings one more
+    keyframe. The time between them is not video."""
+    monkeypatch.setattr(recorder, "MIN_VIDEO", 0.05)
+    monkeypatch.setattr(recorder, "STEP", 0.01)
+    path = tmp_path / "lone.mp4"
+    live = coord.live_stream
+    live.record_clip(str(path), 0.6, 10)
+    await _until(lambda: coord.sessions)
+    session = coord.sessions[0]
+    session.send(0)
+    await asyncio.sleep(0.1)
+    session.send(0)
+    data = await _event(coord, EVENT_RECORDING_FAILED)
+    assert data == {"path": str(path), "reason": "Video stopped after 2 pictures"}
+    assert list(tmp_path.iterdir()) == []
+    await live.async_shutdown()
