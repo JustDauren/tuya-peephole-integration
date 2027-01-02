@@ -670,10 +670,11 @@ async def _session_count(sessions, count) -> None:
 
 
 async def _learn_limit(sessions, seconds) -> None:
-    """Let the first session deliver for a while and go silent for good."""
-    await _session_count(sessions, 1)
-    await _feed(sessions[0], seconds)
-    await _session_count(sessions, 2)
+    """Let two sessions in a row deliver for a while and go silent for good."""
+    for number in (1, 2):
+        await _session_count(sessions, number)
+        await _feed(sessions[number - 1], seconds)
+    await _session_count(sessions, 3)
 
 
 @pytest.mark.asyncio
@@ -686,9 +687,9 @@ async def test_silence_at_the_learned_session_limit_is_not_waited_out(
     loop = asyncio.get_running_loop()
     with coordinator.live_stream.open():
         await _learn_limit(sessions, 0.6)
-        await _feed(sessions[1], 0.6)
+        await _feed(sessions[2], 0.6)
         stopped_sending = loop.time()
-        await _session_count(sessions, 3)
+        await _session_count(sessions, 4)
         assert loop.time() - stopped_sending < 1.0
     await coordinator.live_stream.async_shutdown()
 
@@ -700,10 +701,10 @@ async def test_pause_long_before_the_learned_limit_is_waited_out(
     """Away from the learned limit a pause is still a pause (weak Wi-Fi)."""
     with coordinator.live_stream.open():
         await _learn_limit(sessions, 0.6)
-        await _feed(sessions[1], 0.1)
+        await _feed(sessions[2], 0.1)
         await asyncio.sleep(0.6)
-        assert len(sessions) == 2
-        assert not sessions[1].stopped
+        assert len(sessions) == 3
+        assert not sessions[2].stopped
     await coordinator.live_stream.async_shutdown()
 
 
@@ -715,8 +716,47 @@ async def test_session_that_outlives_the_limit_is_not_cut_after_it(
     long after the learned limit is waited out like any other."""
     with coordinator.live_stream.open():
         await _learn_limit(sessions, 0.6)
-        await _feed(sessions[1], 1.2)
+        await _feed(sessions[2], 1.2)
         await asyncio.sleep(0.6)
-        assert len(sessions) == 2
-        assert not sessions[1].stopped
+        assert len(sessions) == 3
+        assert not sessions[2].stopped
     await coordinator.live_stream.async_shutdown()
+
+
+def test_the_limit_takes_two_sessions_in_a_row_and_one_odd_one_does_not_undo_it(
+    coordinator,
+) -> None:
+    """One session that broke off early (weak Wi-Fi, a power dip) must
+    neither become the limit nor erase the one that was seen twice."""
+    live = coordinator.live_stream
+    live._note_silent_end(369.0)
+    assert live._session_limit is None  # once is not a habit
+    live._note_silent_end(372.0)
+    assert live._session_limit == pytest.approx(370.5)
+
+    live._note_silent_end(99.0)  # the odd one
+    assert live._session_limit == pytest.approx(370.5)
+    live._note_silent_end(371.0)  # not a second odd one at that age
+    assert live._session_limit == pytest.approx(370.5)
+
+    live._note_silent_end(240.0)  # the camera's limit really changed
+    live._note_silent_end(243.0)
+    assert live._session_limit == pytest.approx(241.5)
+
+
+def test_odd_sessions_with_normal_ones_between_them_do_not_add_up(
+    coordinator,
+) -> None:
+    """Two in a row means in a row: a session that went on past the age of
+    an odd stop shows that the camera's limit is not there."""
+    live = coordinator.live_stream
+    live._note_silent_end(369.0)
+    live._note_silent_end(372.0)
+
+    live._note_silent_end(99.0)  # a Wi-Fi drop
+    live._note_video_age(105.0)  # the next session: still within the window
+    assert live._limit_candidate == 99.0
+    live._note_video_age(110.0)  # and past it
+    assert live._limit_candidate is None
+    live._note_silent_end(103.0)  # another drop, days later
+    assert live._session_limit == pytest.approx(370.5)

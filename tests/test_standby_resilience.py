@@ -880,7 +880,8 @@ async def test_standby_takes_silence_at_the_learned_limit_for_the_end(
     coord, monkeypatch
 ):
     """Standby on a peephole that stops sending after the same time in every
-    session: the first stop is waited out, the ones after it are not."""
+    session: the first two stops are waited out, the ones after them are not,
+    and cutting a session short teaches nothing new."""
     monkeypatch.setattr(ls, "LIVE_SILENCE_TIMEOUT", 2.0)
     monkeypatch.setattr(ls, "LIVE_LIMIT_MIN", 0.3)
     monkeypatch.setattr(ls, "LIVE_LIMIT_WINDOW", 0.25)
@@ -902,8 +903,14 @@ async def test_standby_takes_silence_at_the_learned_limit_for_the_end(
 
     first = await run(coord.sessions[0], 0.6, lambda: len(coord.sessions) == 2)
     second = await run(coord.sessions[1], 0.6, lambda: len(coord.sessions) == 3)
-    assert first >= 2.0
-    assert second < 1.0
-    assert "as before" not in coord.sessions[0].report_extra()
-    assert coord.sessions[1].report_extra().endswith("of video, as before")
+    limit = coord.live_stream._session_limit
+    coord.live_stream._limit_candidate = 0.31  # an odd stop, left over
+    third = await run(coord.sessions[2], 0.6, lambda: len(coord.sessions) == 4)
+    assert first >= 1.9
+    assert second >= 1.9
+    assert third < 1.0
+    assert "as before" not in coord.sessions[1].report_extra()
+    assert coord.sessions[2].report_extra().endswith("of video, as before")
+    assert coord.live_stream._session_limit == limit
+    assert coord.live_stream._limit_candidate is None
     await coord.live_stream.async_shutdown()

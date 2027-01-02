@@ -189,7 +189,8 @@ class LiveStream:
         self.keyframe_interval: float | None = None
         self._video_seconds = 0.0  # how long the last connection gave pictures
         # Seconds of video after which the camera ended a session by itself
-        self._session_limit: float | None = None
+        self._session_limit: float | None = None  # seen twice in a row
+        self._limit_candidate: float | None = None  # seen once
         self._busy = False  # the camera refused the last call as too early
         self._transport = DEFAULT_VIDEO_TRANSPORT
         self._use_channel = False  # what "auto" asks for next
@@ -366,6 +367,28 @@ class LiveStream:
         self._recording = self._coordinator.hass.async_create_background_task(
             self._async_record(clip), "tuya_peephole record clip"
         )
+
+    def _note_video_age(self, video_age: float) -> None:
+        """A session that went on past an odd stop's age: no limit there."""
+        candidate = self._limit_candidate
+        if candidate is not None and video_age > candidate + LIVE_LIMIT_WINDOW:
+            self._limit_candidate = None
+
+    def _note_silent_end(self, video_age: float) -> None:
+        """Learn the camera's session limit from silences that were waited out.
+
+        Two sessions in a row that went silent at the same age set it. One
+        that broke off at another age (weak Wi-Fi, a power dip) neither
+        becomes the limit nor erases it, and is forgotten once a later
+        session has gone on past that age. A session cut short at the limit
+        is not counted: it only repeats what is already believed.
+        """
+        candidate = self._limit_candidate
+        if candidate is not None and abs(video_age - candidate) <= LIVE_LIMIT_WINDOW:
+            self._session_limit = (candidate + video_age) / 2
+            self._limit_candidate = None
+        else:
+            self._limit_candidate = video_age
 
     async def _async_record(self, clip: Clip) -> None:
         try:
@@ -758,6 +781,7 @@ class LiveStream:
             if first_video is None and (packets or delivered):
                 first_video = last_packet
             video_age = 0.0 if first_video is None else last_packet - first_video
+            self._note_video_age(video_age)
             limit = self._session_limit
             at_limit = (
                 limit is not None and abs(video_age - limit) <= LIVE_LIMIT_WINDOW
@@ -787,8 +811,13 @@ class LiveStream:
                         self._delivery.ended += (
                             f" after {video_age:.0f} s of video, as before"
                         )
-                if silent and not asleep and video_age >= LIVE_LIMIT_MIN:
-                    self._session_limit = video_age
+                if (
+                    silent
+                    and not asleep
+                    and not at_limit
+                    and video_age >= LIVE_LIMIT_MIN
+                ):
+                    self._note_silent_end(video_age)
                 break
         else:
             if self._delivery is not None:

@@ -107,11 +107,12 @@ LIVE_FIRST_SILENCE_TIMEOUT = 8
 # change reported by Tuya only suggests that it sleeps.
 LIVE_ASLEEP_SILENCE_TIMEOUT = 3
 # A battery peephole ends every session after the same time (about six
-# minutes of video) by no longer sending, without a word. A session that
-# went silent after at least LIVE_LIMIT_MIN seconds of video sets the
-# limit; silence within LIVE_LIMIT_WINDOW of that age is then taken for the
-# end after LIVE_LIMIT_SILENCE_TIMEOUT. Pauses at any other age are waited
-# out as before, and a session that ends at another age sets a new limit.
+# minutes of video) by no longer sending, without a word. Two sessions in
+# a row that went silent at the same age, after at least LIVE_LIMIT_MIN
+# seconds of video, set the limit; silence within LIVE_LIMIT_WINDOW of that
+# age is then taken for the end after LIVE_LIMIT_SILENCE_TIMEOUT. Pauses at
+# any other age are waited out as before. One session that ends at another
+# age changes nothing; two in a row set a new limit.
 LIVE_LIMIT_MIN = 60
 LIVE_LIMIT_WINDOW = 10
 LIVE_LIMIT_SILENCE_TIMEOUT = 3
